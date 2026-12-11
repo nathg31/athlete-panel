@@ -1,0 +1,496 @@
+import { test, expect, type Page } from '@playwright/test';
+import { workoutSchema } from '@athlete-panel/contracts';
+import { weeklyFixture } from '../fixtures/weekly';
+
+const password = process.env.E2E_PASSWORD;
+if (!password) throw new Error('Set E2E_PASSWORD for the isolated synthetic instance.');
+
+async function preview(page: Page) {
+  if (test.info().project.name === 'desktop')
+    await page.setViewportSize({ width: 1600, height: 1000 });
+  const data = weeklyFixture();
+  data.workouts[3] = workoutSchema.parse({
+    ...data.workouts[3],
+    title: 'Threshold intervals',
+    durationSeconds: 4500,
+    steps: [
+      {
+        kind: 'warmup',
+        durationSeconds: 900,
+        target: { kind: 'heartRateBpm', min: 110, max: 130 },
+      },
+      {
+        kind: 'repeat',
+        times: 3,
+        steps: [
+          {
+            kind: 'work',
+            durationSeconds: 600,
+            target: { kind: 'powerWatts', min: 220, max: 245 },
+            notes: 'Keep a smooth cadence.\nEase into each effort.',
+          },
+          { kind: 'recovery', durationSeconds: 300, target: { kind: 'rpe', min: 2, max: 2 } },
+        ],
+      },
+      {
+        kind: 'cooldown',
+        distanceMeters: 1609.344,
+        target: { kind: 'paceSecondsPerKilometer', min: 300, max: 330 },
+      },
+    ],
+  });
+  let writes = 0;
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url().includes('/api/plugins/')) writes++;
+  });
+  await page.clock.setFixedTime(new Date('2030-01-09T12:00:00Z'));
+  await page.route('**/api/workspace?**', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), state: data } });
+  });
+  await page.goto('/login');
+  await page.getByLabel('Password', { exact: true }).fill(password!);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Training calendar', exact: true })).toBeVisible();
+  await page.getByLabel('Go to date').fill('2030-01-07');
+  await expect(page.getByLabel('Go to date')).toHaveValue('2030-01-07');
+  return { data, writes: () => writes };
+}
+
+test('read-only prescription retains repeat structure, all targets, notes and display units', async ({
+  page,
+}, info) => {
+  const { data, writes } = await preview(page);
+  const trigger = page.getByRole('button', { name: 'Threshold intervals' });
+  await trigger.click();
+  const inspector = page.getByRole('complementary', { name: 'Workout details' });
+  const prescription = inspector.getByRole('region', { name: 'Workout prescription' });
+  if (info.project.name === 'desktop') await expect(page.getByRole('dialog')).toHaveCount(0);
+  for (const value of [
+    'Warm up',
+    '15 min',
+    '110–130 bpm',
+    'Repeat 3 times',
+    '10 min',
+    '220–245 W',
+    '5 min',
+    'RPE 2 / 10',
+    '1.6 km',
+    '5:00–5:30 / km',
+  ]) {
+    await expect(prescription).toContainText(value);
+  }
+  await expect(
+    prescription.getByText('Keep a smooth cadence. Ease into each effort.'),
+  ).toBeVisible();
+  await expect(prescription.getByText('Work', { exact: true })).toHaveCount(1);
+  await expect(inspector.getByRole('button', { name: 'Log workout', exact: true })).toBeVisible();
+  await page.screenshot({
+    path: `.runtime/design-review/after-${info.project.name}-dark.png`,
+    animations: 'disabled',
+  });
+  await inspector.getByRole('button', { name: 'Close workout details' }).click();
+  await expect(trigger).toBeFocused();
+  data.profile!.units = 'imperial';
+  await page.reload();
+  await expect(page.locator('.page-content')).toBeVisible();
+  await page
+    .getByRole('button', {
+      name: info.project.name === 'mobile' ? 'Change color theme' : 'Switch to light mode',
+      exact: true,
+    })
+    .click();
+  await trigger.click();
+  await expect(prescription).toContainText('1.0 mi');
+  await expect(prescription).toContainText('8:03–8:51 / mi');
+  await page.screenshot({
+    path: `.runtime/design-review/after-${info.project.name}-light.png`,
+    animations: 'disabled',
+  });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(writes()).toBe(0);
+});
+
+test('overlay contains keyboard focus, closes one layer at a time, and preserves an editor across resizing', async ({
+  page,
+}, info) => {
+  const { writes } = await preview(page);
+  const trigger = page.getByRole('button', { name: 'Threshold intervals' });
+  await trigger.click();
+  const inspector = page.getByRole('complementary', { name: 'Workout details' });
+  const close = inspector.getByRole('button', { name: 'Close workout details' });
+  await expect(close).toBeFocused();
+  if (info.project.name === 'mobile') {
+    await expect(page.getByRole('dialog', { name: 'Workout details', exact: true })).toBeVisible();
+    await page.keyboard.press('Shift+Tab');
+    // The shared Sheet keeps keyboard focus inside the inspector.
+    expect(
+      await page.evaluate(
+        () =>
+          document.activeElement === document.body ||
+          Boolean(document.activeElement?.closest('.inspector-frame')),
+      ),
+    ).toBe(true);
+    await page.keyboard.press('Tab');
+    await expect(close).toBeFocused();
+    await inspector.getByRole('button', { name: 'Delete workout', exact: true }).focus();
+    await page.keyboard.press('Tab');
+    expect(
+      await page.evaluate(
+        () =>
+          document.activeElement === document.body ||
+          Boolean(document.activeElement?.closest('.inspector-frame')),
+      ),
+    ).toBe(true);
+    for (const button of [
+      close,
+      inspector.getByRole('button', { name: 'Log workout', exact: true }),
+    ]) {
+      const box = await button.boundingBox();
+      expect(box!.width).toBeGreaterThanOrEqual(44);
+      expect(box!.height).toBeGreaterThanOrEqual(44);
+    }
+  }
+  await inspector.getByRole('button', { name: 'Log workout', exact: true }).click();
+  const completion = page.getByRole('dialog', { name: 'Log completion', exact: true });
+  await expect(completion.getByRole('radio', { name: 'Completed', exact: true })).toHaveAttribute(
+    'aria-checked',
+    'true',
+  );
+  if (info.project.name === 'mobile') {
+    await expect
+      .poll(
+        async () =>
+          (await completion.getByRole('radio', { name: 'Completed', exact: true }).boundingBox())!
+            .height,
+      )
+      .toBeGreaterThanOrEqual(44);
+  }
+  await completion.getByRole('radio', { name: 'Partial', exact: true }).click();
+  await expect(completion.getByRole('radio', { name: 'Partial', exact: true })).toHaveAttribute(
+    'aria-checked',
+    'true',
+  );
+  await page.keyboard.press('Escape');
+  await expect(completion).not.toBeVisible();
+  await expect(inspector).toBeVisible();
+  await expect(inspector.getByRole('button', { name: 'Log workout', exact: true })).toBeFocused();
+  await inspector.getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit workout', exact: true });
+  await editor
+    .getByLabel('Workout description')
+    .fill('An unsaved draft must survive a viewport change.');
+  await page.setViewportSize({ width: info.project.name === 'mobile' ? 1600 : 390, height: 844 });
+  await expect(editor.getByLabel('Workout description')).toHaveValue(
+    'An unsaved draft must survive a viewport change.',
+  );
+  expect(await editor.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(editor).not.toBeVisible();
+  await expect(inspector).toBeVisible();
+  await expect
+    .poll(() =>
+      page
+        .locator('.inspector-frame')
+        .evaluate((element) => element.getAttribute('data-overlay') === 'true'),
+    )
+    .toBe(info.project.name === 'desktop');
+  await expect(inspector.getByRole('button', { name: 'Edit', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(inspector).not.toBeVisible();
+  await expect(trigger).toBeFocused();
+  expect(await page.locator('body').evaluate((element) => element.style.overflow)).not.toBe(
+    'hidden',
+  );
+  expect(writes()).toBe(0);
+});
+
+test('long details reflow at narrow and landscape widths while close and logging stay reachable', async ({
+  page,
+}, info) => {
+  test.skip(
+    info.project.name !== 'mobile',
+    'Responsive content check runs once with touch emulation.',
+  );
+  const { data } = await preview(page);
+  data.workouts[3]!.title =
+    'A very long session title with an unbroken reference abcdefghijklmnopqrstuvwxyz0123456789';
+  data.workouts[3]!.notes = 'Review one interval at a time.\n'.repeat(60);
+  await page.reload();
+  // The shell can appear while locale/profile initialization is still changing the week.
+  await expect(page.getByLabel('Go to date')).toHaveValue('2030-01-07');
+  await page.setViewportSize({ width: 320, height: 640 });
+  const add = page.getByRole('button', { name: 'Add to 7 Jan', exact: true });
+  await expect(add).toBeVisible();
+  await expect
+    .poll(
+      async () => {
+        const box = await add.boundingBox();
+        return box ? Math.min(box.width, box.height) : 0;
+      },
+      { message: 'The day-add button must have a visible 44px touch target in both dimensions.' },
+    )
+    .toBeGreaterThanOrEqual(44);
+  await page.getByRole('button', { name: data.workouts[3]!.title }).tap();
+  const inspector = page.getByRole('complementary', { name: 'Workout details' });
+  for (const width of [320, 768, 1024]) {
+    await page.setViewportSize({ width, height: width === 768 ? 390 : 640 });
+    await inspector
+      .getByRole('button', { name: 'Delete workout', exact: true })
+      .scrollIntoViewIfNeeded();
+    expect(await inspector.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(
+      true,
+    );
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+      true,
+    );
+    await expect(inspector.getByRole('button', { name: 'Close workout details' })).toBeInViewport();
+    await expect(
+      inspector.getByRole('button', { name: 'Log workout', exact: true }),
+    ).toBeInViewport();
+    await page.screenshot({
+      path: `.runtime/design-review/after-long-${width}.png`,
+      animations: 'disabled',
+    });
+  }
+  await inspector.getByRole('button', { name: 'Log workout', exact: true }).tap();
+  await expect(page.getByRole('dialog', { name: 'Log completion', exact: true })).toBeVisible();
+});
+
+test('calendar stays compact on desktop with usable phone cards', async ({ page }, info) => {
+  const { writes } = await preview(page);
+  await expect(page.getByRole('group', { name: 'Calendar layout' })).toHaveCount(0);
+  await expect(page.locator('.calendar-day')).toHaveCount(21);
+  const trigger = page.getByRole('button', { name: 'Threshold intervals' });
+  const inspector = page.getByRole('complementary', { name: 'Workout details' });
+  if (info.project.name === 'desktop') {
+    await trigger.click();
+    for (const width of [1060, 1280, 1440]) {
+      await page.setViewportSize({ width, height: 1000 });
+      const days = page.locator('.calendar-week').first().locator('.calendar-day');
+      const first = await days.first().boundingBox();
+      const last = await days.last().boundingBox();
+      expect(last!.x).toBeGreaterThan(first!.x);
+      expect(last!.y).toBeCloseTo(first!.y, 0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+        true,
+      );
+      await expect(inspector).toHaveCount(1);
+      await expect(page.locator('.calendar-session.selected')).toContainText('Threshold intervals');
+      await expect(
+        inspector.getByRole('button', { name: 'Log workout', exact: true }),
+      ).toBeVisible();
+    }
+  }
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate((value) => (document.documentElement.dataset.theme = value), theme);
+    await page.screenshot({
+      path: `.runtime/design-review/compact-only-${info.project.name}-${theme}.png`,
+      animations: 'disabled',
+    });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+      true,
+    );
+  }
+  if (info.project.name === 'mobile') {
+    await page.setViewportSize({ width: 320, height: 740 });
+    const card = await trigger.boundingBox();
+    expect(card!.width).toBeGreaterThan(200);
+    for (const control of [
+      page.getByRole('button', { name: 'Add workout', exact: true }),
+      page.getByRole('button', { name: 'Add to 7 Jan', exact: true }),
+    ]) {
+      const box = await control.boundingBox();
+      expect(box!.height).toBeGreaterThanOrEqual(44);
+      expect(box!.width).toBeGreaterThanOrEqual(44);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+      true,
+    );
+    await trigger.tap();
+    await expect(page.getByRole('dialog', { name: 'Workout details', exact: true })).toHaveCount(1);
+    await inspector.getByRole('button', { name: 'Log workout', exact: true }).tap();
+    await expect(page.getByRole('dialog', { name: 'Log completion', exact: true })).toBeVisible();
+  }
+  expect(writes()).toBe(0);
+});
+
+test('logging a future workout starts on today and cannot pick a later date', async ({ page }) => {
+  await preview(page);
+  await page.getByRole('button', { name: 'Threshold intervals' }).click();
+  const inspector = page.getByRole('complementary', { name: 'Workout details' });
+  await inspector.getByRole('button', { name: 'Log workout', exact: true }).click();
+  const completion = page.getByRole('dialog', { name: 'Log completion', exact: true });
+  const date = completion.getByLabel('Performed date');
+  await expect(date).toHaveValue('2030-01-09');
+  await expect(date).toHaveAttribute('max', '2030-01-09');
+  await completion.getByRole('radio', { name: 'Skipped', exact: true }).click();
+  await expect(date).not.toHaveAttribute('max');
+});
+
+test('a save finishing after a week change reloads the new week', async ({ page }, info) => {
+  test.skip(info.project.name === 'mobile', 'The phone inspector is modal.');
+  await preview(page);
+  let releaseSave: () => void = () => undefined;
+  const heldSave = new Promise<void>((resolve) => {
+    releaseSave = resolve;
+  });
+  await page.route('**/api/plugins/training/mutate', async (route) => {
+    await heldSave;
+    await route.fulfill({ json: { id: crypto.randomUUID(), changes: [] } });
+  });
+  await page.getByRole('button', { name: 'Short easy run' }).click();
+  const inspector = page.getByRole('complementary', { name: 'Workout details' });
+  await inspector.getByRole('button', { name: 'Duplicate', exact: true }).click();
+  await page
+    .getByRole('alertdialog')
+    .getByRole('button', { name: 'Duplicate workout', exact: true })
+    .click();
+  const nextWeekLoaded = page.waitForResponse((response) =>
+    response.url().includes('/api/workspace?from=2030-01-14'),
+  );
+  await page.getByRole('button', { name: 'Next week', exact: true }).click();
+  await nextWeekLoaded;
+  const reload = page.waitForResponse(
+    (response) =>
+      response.url().includes('/api/workspace?') && response.request().method() === 'GET',
+  );
+  releaseSave();
+  expect(new URL((await reload).url()).searchParams.get('from')).toBe('2030-01-14');
+  await expect(page.getByLabel('Go to date')).toHaveValue('2030-01-14');
+});
+
+test('imperial edits keep stored distances the owner did not change', async ({ page }) => {
+  const { data } = await preview(page);
+  data.profile!.units = 'imperial';
+  await page.reload();
+  await expect(page.locator('.page-content')).toBeVisible();
+  const sent: { values: Record<string, unknown> }[] = [];
+  await page.route('**/api/plugins/training/mutate', async (route) => {
+    sent.push(...route.request().postDataJSON().commands);
+    await route.fulfill({ json: { id: crypto.randomUUID(), changes: [] } });
+  });
+  await page.getByRole('button', { name: 'Short easy run' }).click();
+  const inspector = page.getByRole('complementary', { name: 'Workout details' });
+  await inspector.getByRole('button', { name: 'Edit', exact: true }).click();
+  await page.getByLabel('Workout title').fill('Short easy run, renamed');
+  await page.getByRole('button', { name: 'Save workout', exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]!.values.distanceMeters).toBe(10000);
+  await inspector.getByRole('button', { name: 'Edit completion', exact: true }).click();
+  await page.getByRole('button', { name: 'Save completion', exact: true }).click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1]!.values.distanceMeters).toBe(5000);
+  await inspector.getByRole('button', { name: 'Edit completion', exact: true }).click();
+  await page.getByLabel('Actual distance · mi').fill('2');
+  const reloaded = page.waitForResponse((response) => response.url().includes('/api/workspace?'));
+  await page.getByRole('button', { name: 'Save completion', exact: true }).click();
+  await expect.poll(() => sent.length).toBe(3);
+  await reloaded;
+  expect(sent[2]!.values.distanceMeters).toBe(2 * 1609.344);
+});
+
+test('edits keep stored durations the owner did not change', async ({ page }) => {
+  const { data } = await preview(page);
+  const run = data.workouts.find((workout) => workout.title === 'Short easy run')!;
+  run.durationSeconds = 31;
+  run.completion!.durationSeconds = 31;
+  await page.reload();
+  await expect(page.locator('.page-content')).toBeVisible();
+  const sent: { values: Record<string, unknown> }[] = [];
+  await page.route('**/api/plugins/training/mutate', async (route) => {
+    sent.push(...route.request().postDataJSON().commands);
+    await route.fulfill({ json: { id: crypto.randomUUID(), changes: [] } });
+  });
+  await page.getByRole('button', { name: 'Short easy run' }).click();
+  const inspector = page.getByRole('complementary', { name: 'Workout details' });
+  await inspector.getByRole('button', { name: 'Edit', exact: true }).click();
+  await page.getByLabel('Workout title').fill('Short easy run, renamed');
+  await page.getByRole('button', { name: 'Save workout', exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]!.values.durationSeconds).toBe(31);
+  await inspector.getByRole('button', { name: 'Edit completion', exact: true }).click();
+  await page.getByRole('button', { name: 'Save completion', exact: true }).click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent[1]!.values.durationSeconds).toBe(31);
+  await inspector.getByRole('button', { name: 'Edit completion', exact: true }).click();
+  await page.getByLabel('Actual duration · minutes').fill('0.5');
+  const reloaded = page.waitForResponse((response) => response.url().includes('/api/workspace?'));
+  await page.getByRole('button', { name: 'Save completion', exact: true }).click();
+  await expect.poll(() => sent.length).toBe(3);
+  await reloaded;
+  expect(sent[2]!.values.durationSeconds).toBe(30);
+});
+
+test('a warm-up ends on the lap button in the editor and the details', async ({ page }) => {
+  const { data } = await preview(page);
+  const sent: { values: { steps: unknown[] } }[] = [];
+  await page.route('**/api/plugins/training/mutate', async (route) => {
+    sent.push(...route.request().postDataJSON().commands);
+    await route.fulfill({ json: { id: crypto.randomUUID(), changes: [] } });
+  });
+  await page.getByRole('button', { name: 'Add workout', exact: true }).first().click();
+  const editor = page.getByRole('dialog', { name: 'Add workout' });
+  await page.getByLabel('Workout title').fill('Hill repeats');
+  await page.getByRole('button', { name: 'Add intervals', exact: true }).click();
+  await page.getByRole('button', { name: 'Add interval', exact: true }).click();
+  await page.getByRole('button', { name: 'Add interval', exact: true }).click();
+  const intervals = editor.locator('.interval-editor-row');
+  await intervals.first().getByLabel('Phase').selectOption('warmup');
+  await intervals.first().getByLabel('Measure').selectOption('lapButton');
+  await expect(intervals.first().getByLabel('Duration · minutes')).toHaveCount(0);
+  await intervals.last().getByLabel('Measure').selectOption('lapButton');
+  await intervals.last().getByLabel('Measure').selectOption('time');
+  await editor.getByRole('button', { name: 'Add workout', exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]!.values.steps).toEqual([
+    {
+      kind: 'warmup',
+      durationSeconds: null,
+      distanceMeters: null,
+      endsOnLapButton: true,
+      target: null,
+      notes: '',
+    },
+    { kind: 'work', durationSeconds: 300, distanceMeters: null, target: null, notes: '' },
+  ]);
+  data.workouts[3]!.steps[0] = sent[0]!.values.steps[0] as (typeof data.workouts)[3]['steps'][0];
+  await page.reload();
+  await page.getByRole('button', { name: 'Threshold intervals' }).click();
+  await expect(
+    page
+      .getByRole('complementary', { name: 'Workout details' })
+      .getByRole('region', { name: 'Workout prescription' }),
+  ).toContainText('Until lap button');
+});
+
+test('a new interval target starts empty and cannot be saved until filled', async ({ page }) => {
+  await preview(page);
+  const sent: { values: { steps: { target: unknown }[] } }[] = [];
+  await page.route('**/api/plugins/training/mutate', async (route) => {
+    sent.push(...route.request().postDataJSON().commands);
+    await route.fulfill({ json: { id: crypto.randomUUID(), changes: [] } });
+  });
+  await page.getByRole('button', { name: 'Add workout', exact: true }).first().click();
+  const editor = page.getByRole('dialog', { name: 'Add workout' });
+  await page.getByLabel('Workout title').fill('Tempo run');
+  await page.getByRole('button', { name: 'Add intervals', exact: true }).click();
+  await page.getByRole('button', { name: 'Add interval', exact: true }).click();
+  await page.getByLabel('Effort target').selectOption('paceSecondsPerKilometer');
+  await expect(page.getByLabel('Minimum')).toHaveValue('');
+  await expect(page.getByLabel('Maximum')).toHaveValue('');
+  await editor.getByRole('button', { name: 'Add workout', exact: true }).click();
+  await expect(editor).toBeVisible();
+  expect(sent).toHaveLength(0);
+  await page.getByLabel('Minimum').fill('270');
+  await page.getByLabel('Maximum').fill('285');
+  const reloaded = page.waitForResponse((response) => response.url().includes('/api/workspace?'));
+  await editor.getByRole('button', { name: 'Add workout', exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  await reloaded;
+  expect(sent[0]!.values.steps[0]!.target).toEqual({
+    kind: 'paceSecondsPerKilometer',
+    min: 270,
+    max: 285,
+  });
+});

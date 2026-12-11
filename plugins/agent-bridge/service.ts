@@ -1,0 +1,294 @@
+import { persistAndAudit } from '../../instance/commit';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import {
+  agentCommandsSchema,
+  grantScopeSchema,
+  scopeFromGrant,
+  planningScope,
+  agentGrantValuesSchema,
+  type Command,
+  proposalApplyInputSchema,
+  proposalDetailsSchema,
+  proposalExpiresAt,
+} from '../../packages/contracts/src';
+import { connection, transaction, type Transaction } from '../../packages/host/src/db';
+import { canonical, digest, randomToken } from '../../packages/host/src/crypto';
+import { assert } from '../../packages/host/src/errors';
+import { loadWorkspace } from '../../instance/services';
+import { applyCommands } from '../training/public/server';
+import { idempotent, undoChange } from '../training/public/server';
+import { todayInTimeZone } from '../training/public/shared';
+import { recentHealthAndWeeklyAverages } from './health-weeks';
+import { proposalBaseline, rememberPlanningRead } from './planning-reads';
+import { readRaceCourseIfEnabled } from '../../instance/race-context';
+
+import {
+  boundedContext,
+  hasStepNotes,
+  hasExerciseInstructions,
+  assertReadableSources,
+  assertBounded,
+} from './proposal-validation';
+import { evaluateProposal, reviewProposal } from './proposal-review';
+
+export async function createGrant(body: unknown) {
+  const input = agentGrantValuesSchema.parse(body);
+  const scope = scopeFromGrant(input);
+  const id = randomUUID(),
+    token = randomToken();
+  const expiresAt = new Date(Date.now() + input.expiresInHours * 3600000).toISOString();
+  await transaction(async (tx) => {
+    await tx`insert into host.grants(id,token_hash,label,scope,expires_at) values(${id},${digest(token)},${input.label},${tx.json(scope)},${expiresAt})`;
+  });
+  return { grant: { id, label: input.label, ...scope, expiresAt, revoked: false }, token };
+}
+export async function revokeGrant(body: unknown) {
+  const { id } = z.object({ id: z.uuid() }).parse(body);
+  await transaction(async (tx) => {
+    await tx`update host.grants set revoked=true where id=${id}`;
+  });
+  return { ok: true };
+}
+export async function grantForToken(
+  token: string,
+  tx: Transaction | ReturnType<typeof connection>,
+) {
+  const [grant] =
+    await tx`select * from host.grants where token_hash=${digest(token)} and revoked=false and expires_at>clock_timestamp()`;
+  assert(grant, 'invalid_grant', 'This agent grant is expired or revoked.', 401);
+  return grant;
+}
+export async function contextForToken(token: string) {
+  const candidate = await grantForToken(token, connection());
+  return transaction(async (tx) => {
+    const grant = await grantForToken(token, tx),
+      scope = planningScope(grantScopeSchema.parse(grant.scope));
+    assert(
+      scope,
+      'forbidden',
+      'This connection has no training proposal permission. Approve planning access in the browser.',
+      403,
+    );
+    assert(
+      grant.id === candidate.id,
+      'invalid_grant',
+      'This agent grant is expired or revoked.',
+      401,
+    );
+    const context = boundedContext(await loadWorkspace(tx, scope), scope);
+    return {
+      version: 1,
+      scope,
+      context: {
+        ...context,
+        ...recentHealthAndWeeklyAverages(
+          context,
+          scope,
+          todayInTimeZone(context.profile?.timezone),
+        ),
+        ...(scope.raceId ? { raceCourse: await readRaceCourseIfEnabled(scope.raceId, tx) } : {}),
+      },
+      contextDigest: await rememberPlanningRead(tx, grant.id, context),
+      expiresAt: grant.expires_at,
+    };
+  });
+}
+function assignIds(commands: Command[]): Command[] {
+  return commands.map((c) =>
+    c.action.endsWith('.create') || c.action.endsWith('.duplicate')
+      ? ({
+          ...c,
+          values: {
+            ...('values' in c ? c.values : {}),
+            id: ('values' in c && 'id' in c.values && c.values.id) || randomUUID(),
+          },
+        } as Command)
+      : c,
+  );
+}
+export async function submitProposal(token: string, body: unknown) {
+  const candidate = await grantForToken(token, connection());
+  const input = z
+    .object({
+      commands: agentCommandsSchema,
+      summary: z.string().min(1).max(500),
+      contextDigest: z.string().length(64),
+      idempotencyKey: z.uuid(),
+    })
+    .strict()
+    .parse(body);
+  return transaction(async (tx) => {
+    const grant = await grantForToken(token, tx),
+      scope = planningScope(grantScopeSchema.parse(grant.scope));
+    assert(
+      scope,
+      'forbidden',
+      'This connection has no training proposal permission. Approve planning access in the browser.',
+      403,
+    );
+    assert(
+      grant.id === candidate.id,
+      'invalid_grant',
+      'This agent grant is expired or revoked.',
+      401,
+    );
+    return idempotent(
+      tx,
+      input.idempotencyKey,
+      { operation: 'propose', grantId: grant.id, ...input },
+      async () => {
+        const before = await loadWorkspace(tx, scope),
+          context = boundedContext(before, scope);
+        const snapshot = await proposalBaseline(tx, grant.id, input.contextDigest, context);
+        const commands = assignIds(input.commands);
+        assertReadableSources(commands, before, scope);
+        const racePlanCommands = commands.filter(
+          (command) => command.action === 'racePlan.create' || command.action === 'racePlan.update',
+        );
+        if (racePlanCommands.length) {
+          const courseId = (await readRaceCourseIfEnabled(scope.raceId!, tx))?.courseId ?? null;
+          assert(
+            racePlanCommands.every((command) => command.values.courseId === courseId),
+            'stale_context',
+            'The race course changed. Read the training context again and review your race plan.',
+            409,
+          );
+        }
+        const result = applyCommands(before, commands, { actor: 'agent' });
+        if (!scope.includeNotes)
+          for (const command of commands) {
+            assert(
+              !(
+                'values' in command &&
+                'notes' in command.values &&
+                (command.action.endsWith('.update') || command.values.notes !== '')
+              ),
+              'forbidden',
+              'This grant does not allow reading or editing notes.',
+              403,
+            );
+            if (command.action === 'plan.update')
+              assert(
+                !('description' in command.values),
+                'forbidden',
+                'Editing plan notes requires notes access.',
+                403,
+              );
+            if (command.action === 'plan.create')
+              assert(
+                !command.values.description,
+                'forbidden',
+                'Creating plan notes requires notes access.',
+                403,
+              );
+            if (
+              (command.action === 'workout.create' || command.action === 'workout.update') &&
+              command.values.exercises
+            ) {
+              const source =
+                command.action === 'workout.update'
+                  ? before.workouts.find((w) => w.id === command.id)
+                  : undefined;
+              assert(
+                !hasExerciseInstructions(command.values.exercises) &&
+                  !hasExerciseInstructions(source?.exercises),
+                'forbidden',
+                'Editing exercises with private instructions requires notes access.',
+                403,
+              );
+            }
+            if (
+              (command.action === 'workout.create' || command.action === 'workout.update') &&
+              command.values.steps
+            ) {
+              const source =
+                command.action === 'workout.update'
+                  ? before.workouts.find((w) => w.id === command.id)
+                  : undefined;
+              assert(
+                !hasStepNotes(command.values.steps) && (!source || !hasStepNotes(source.steps)),
+                'forbidden',
+                'Editing intervals with private notes requires notes access.',
+                403,
+              );
+            }
+          }
+        assertBounded(result.changes, before, result.state, scope);
+        const id = randomUUID();
+        const proposalDigest = digest(
+          canonical({
+            commands,
+            changes: result.changes,
+            contextDigest: input.contextDigest,
+            summary: input.summary,
+          }),
+        );
+        await tx`insert into host.proposals(id,grant_id,status,summary,commands,changes,context,digest) values(${id},${grant.id},'pending',${input.summary},${tx.json(commands as never)},${tx.json(result.changes as never)},${tx.json({ version: 'version' in grant.scope ? 3 : 2, scope, digest: input.contextDigest, snapshot } as never)},${proposalDigest})`;
+        return {
+          id,
+          digest: proposalDigest,
+          status: 'pending',
+          affected: result.changes.map((c) => ({ entity: c.entity, id: c.id })),
+        };
+      },
+    );
+  });
+}
+export async function applyProposal(body: unknown) {
+  const input = proposalApplyInputSchema.parse(body);
+  return transaction((tx) =>
+    idempotent(tx, input.idempotencyKey, { operation: 'apply', ...input }, async () => {
+      const { proposal, result, review } = await evaluateProposal(tx, input);
+      const conflict = review.conflicts[0];
+      assert(
+        !conflict,
+        conflict?.code ?? 'proposal_unavailable',
+        conflict?.message ?? 'This proposal cannot be applied.',
+        conflict?.status ?? 409,
+      );
+      assert(result, 'proposal_unavailable', 'This proposal cannot be applied.', 409);
+      assert(
+        input.reviewedContextDigest === undefined ||
+          input.reviewedContextDigest === review.currentContextDigest,
+        'stale_context',
+        'Context changed again. Review the latest context before applying.',
+        409,
+      );
+      assert(
+        review.applicability !== 'review-required' ||
+          input.reviewedContextDigest === review.currentContextDigest,
+        'stale_context',
+        'Context changed. Review the latest context before applying.',
+        409,
+      );
+      const id = await persistAndAudit(tx, result.changes, proposal.summary, 'agent');
+      const output = { id, proposalId: proposal.id, changes: result.changes };
+      await tx`update host.proposals set status='applied',result=${tx.json(output as never)} where id=${proposal.id}`;
+      return output;
+    }),
+  );
+}
+export async function rejectProposal(body: unknown) {
+  const { id } = z.object({ id: z.uuid() }).parse(body);
+  await transaction(async (tx) => {
+    await tx`update host.proposals set status='rejected' where id=${id} and status='pending'`;
+  });
+  return { ok: true };
+}
+export { undoChange, reviewProposal };
+
+/** Owner-only detail operation; the external grant adapter does not expose it. */
+export async function proposalDetails(body: unknown) {
+  const { id } = z.object({ id: z.uuid() }).parse(body);
+  const rows =
+    await connection()`select id,status,digest,created_at,summary,changes from host.proposals where id=${id}`;
+  const row = rows[0];
+  assert(row, 'not_found', 'This proposal is unavailable.', 404);
+  return proposalDetailsSchema.parse({
+    ...row,
+    createdAt: row.created_at.toISOString(),
+    expiresAt: proposalExpiresAt(row.created_at),
+    warnings: [],
+  });
+}

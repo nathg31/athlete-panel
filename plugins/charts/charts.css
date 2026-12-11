@@ -1,0 +1,312 @@
+:root {
+  --chart-recorded: #c3c8ce;
+  --chart-race: #e3ad77;
+  --chart-running: #3987e5;
+  --chart-cycling: #199e70;
+  --chart-winter-sports: #9085e9;
+  --chart-hiking: #008300;
+  --chart-swimming: #d55181;
+  --chart-other: var(--muted);
+  --chart-load: color-mix(in srgb, var(--chart-recorded) 45%, transparent);
+  --chart-target: color-mix(in srgb, var(--muted) 28%, transparent);
+}
+:root[data-theme='light'] {
+  --chart-recorded: #46525d;
+  --chart-race: #864c17;
+  --chart-running: #2a78d6;
+  --chart-cycling: #1baf7a;
+  --chart-winter-sports: #6250d6;
+  --chart-swimming: #e87ba4;
+}
+.charts-templates {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.charts-templates li {
+  border-bottom: 1px solid var(--line);
+}
+.charts-template {
+  display: flex;
+  width: 100%;
+  min-height: 64px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 4px;
+  text-align: left;
+  color: var(--text);
+}
+.charts-template:hover {
+  background: var(--hover);
+}
+.charts-template > span {
+  display: grid;
+  gap: 2px;
+}
+.charts-template strong {
+  font-size: 16px;
+  font-weight: 600;
+}
+.charts-template span span {
+  color: var(--muted);
+}
+.charts-back {
+  min-height: 44px;
+  padding-inline: 0;
+  margin-bottom: 4px;
+}
+.charts-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.charts-filters .field {
+  width: min(100%, 180px);
+}
+.charts-filters select,
+.charts-filters input {
+  min-height: 44px;
+}
+.charts-sport-filter {
+  padding-top: 16px;
+}
+.charts-sport-filter .field {
+  width: min(100%, 180px);
+}
+.charts-sport-filter select {
+  min-height: 44px;
+}
+.charts-figure {
+  margin: 0;
+  padding: 24px 0;
+  transition: opacity 180ms ease;
+}
+.charts-figure[data-loading='true'] {
+  opacity: 0.6;
+}
+.charts-figure figcaption {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+.charts-figure figcaption p {
+  color: var(--muted);
+  max-width: 70ch;
+}
+.charts-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  color: var(--text);
+}
+.charts-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.charts-key {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.charts-key-recorded {
+  background: var(--chart-recorded);
+}
+.charts-key-planned {
+  width: 16px;
+  height: 0;
+  border-top: 2px dashed var(--muted);
+  border-radius: 0;
+}
+.charts-key-target {
+  background: var(--chart-target);
+}
+.charts-key-race {
+  width: 2px;
+  height: 12px;
+  background: var(--chart-race);
+  border-radius: 0;
+}
+.charts-key-running {
+  background: var(--chart-running);
+}
+.charts-key-cycling {
+  background: var(--chart-cycling);
+}
+.charts-key-winter_sports {
+  background: var(--chart-winter-sports);
+}
+.charts-key-hiking {
+  background: var(--chart-hiking);
+}
+.charts-key-swimming {
+  background: var(--chart-swimming);
+}
+.charts-key-other {
+  background: var(--chart-other);
+}
+.charts-key-night {
+  border-radius: 50%;
+  background: var(--muted);
+}
+.charts-key-average {
+  width: 16px;
+  height: 0;
+  border-top: 2px solid var(--chart-recorded);
+  border-radius: 0;
+}
+.charts-key-load {
+  background: var(--chart-load);
+}
+.charts-key-long-average {
+  width: 16px;
+  height: 0;
+  border-top: 2px dashed var(--muted);
+  border-radius: 0;
+}
+.charts-key-usual-range {
+  width: 16px;
+  background: color-mix(in srgb, var(--chart-recorded) 14%, transparent);
+}
+.charts-plot {
+  width: 100%;
+  height: 260px;
+  aspect-ratio: auto;
+  font-variant-numeric: tabular-nums;
+}
+.charts-plot .recharts-cartesian-axis-tick text,
+.charts-plot .recharts-label {
+  font-size: 12px;
+  fill: var(--muted);
+}
+.charts-plot .charts-race-label {
+  fill: var(--muted);
+}
+.charts-tooltip {
+  display: grid;
+  gap: 6px;
+  min-width: 180px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: var(--shadow);
+}
+.charts-tooltip dl {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+.charts-tooltip dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.charts-tooltip dt {
+  color: var(--muted);
+}
+.charts-tooltip dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.charts-values {
+  margin-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.charts-values summary {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  cursor: pointer;
+  font-weight: 600;
+}
+.charts-values-scroll {
+  overflow-x: auto;
+}
+.charts-values table {
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 600px) {
+  .charts-plot {
+    height: 240px;
+  }
+  .charts-plot .charts-race-label {
+    display: none;
+  }
+}
+
+.charts-filter-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.charts-sports-trigger {
+  min-height: 44px;
+  width: 100%;
+  justify-content: space-between;
+  font-weight: 400;
+}
+.charts-sports-trigger > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.charts-sports-trigger > svg {
+  flex-shrink: 0;
+}
+.charts-sports-picker {
+  width: min(290px, calc(100vw - 32px));
+  max-height: var(--radix-popover-content-available-height);
+  overflow-y: auto;
+}
+.charts-sports-picker > p {
+  color: var(--muted);
+  margin-bottom: 12px;
+}
+.charts-sports-picker > button {
+  min-height: 44px;
+  width: 100%;
+  margin-bottom: 8px;
+}
+.charts-sport-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+}
+.charts-sport-option > label {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  cursor: pointer;
+}
+.charts-sport-option > button {
+  min-height: 44px;
+  color: var(--muted);
+}
+.charts-sport-option:has(button:disabled) {
+  cursor: default;
+}
+@media (max-width: 600px) {
+  .charts-filters {
+    flex-wrap: wrap;
+  }
+  .charts-filters .field {
+    flex: 1 1 140px;
+    min-width: 0;
+  }
+}

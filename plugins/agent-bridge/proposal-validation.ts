@@ -1,0 +1,300 @@
+import {
+  type Command,
+  type EntityChange,
+  type WorkspaceState,
+  type WorkoutStep,
+  type Period,
+  type RacePlan,
+  type PlanningScope,
+  type TrainingEvent,
+} from '../../packages/contracts/src';
+import { assert } from '../../packages/host/src/errors';
+import { effectiveDate } from '../training/public/server';
+type Scope = PlanningScope;
+export const hasExerciseInstructions = (
+  exercises: WorkspaceState['workouts'][number]['exercises'],
+) => exercises?.some((exercise) => Boolean(exercise.instructions)) ?? false;
+export const hasStepNotes = (steps: WorkoutStep[]) =>
+  steps.some((step) =>
+    step.kind === 'repeat' ? step.steps.some((child) => Boolean(child.notes)) : Boolean(step.notes),
+  );
+const withoutStepNotes = (steps: WorkoutStep[]): WorkoutStep[] =>
+  steps.map((step) =>
+    step.kind === 'repeat'
+      ? { ...step, steps: step.steps.map((child) => ({ ...child, notes: '' })) }
+      : { ...step, notes: '' },
+  );
+export function boundedContext(state: WorkspaceState, scope: Scope) {
+  const within = (date: string | null) => date !== null && date >= scope.from && date <= scope.to;
+  const workouts = state.workouts.filter(
+    (w) =>
+      within(effectiveDate(w, state.plans)) || (w.completion && within(w.completion.performedDate)),
+  );
+  const planIds = new Set(
+    workouts.flatMap((w) => (w.schedule.kind === 'plan' ? [w.schedule.planId] : [])),
+  );
+  const notes = scope.includeNotes
+    ? state.notes.filter((n) => within(effectiveDate(n, state.plans)))
+    : [];
+  for (const note of notes) if (note.schedule.kind === 'plan') planIds.add(note.schedule.planId);
+  return {
+    profile: state.profile,
+    plans: state.plans
+      .filter((p) => planIds.has(p.id) || within(p.startDate))
+      .map((p) => (scope.includeNotes ? p : { ...p, description: '' })),
+    workouts: workouts.map((w) =>
+      scope.includeNotes
+        ? w
+        : {
+            ...w,
+            notes: '',
+            steps: withoutStepNotes(w.steps),
+            ...(w.exercises
+              ? {
+                  exercises: w.exercises.map((exercise) => ({
+                    ...exercise,
+                    ...(exercise.instructions !== undefined ? { instructions: '' } : {}),
+                  })),
+                }
+              : {}),
+            completion: w.completion
+              ? {
+                  ...w.completion,
+                  reason: '',
+                  ...(w.completion.notes !== undefined ? { notes: '' } : {}),
+                }
+              : null,
+          },
+    ),
+    notes,
+    events: state.events
+      .filter((e) => within(e.date))
+      .map((e) => (scope.includeNotes ? e : { ...e, notes: '' })),
+    periods: state.periods.filter((p) => p.startDate <= scope.to && p.endDate >= scope.from),
+    ...(scope.raceId
+      ? { racePlans: state.racePlans.filter((racePlan) => racePlan.eventId === scope.raceId) }
+      : {}),
+    injuries: state.injuries
+      .filter((i) => i.startDate <= scope.to && (i.endDate === null || i.endDate >= scope.from))
+      .map((i) => (scope.includeNotes ? i : { ...i, notes: '' })),
+    activities: state.activities.filter((a) => within(a.localDate)),
+    health: state.health.filter((h) => within(h.localDate)),
+  };
+}
+export type BoundedContext = ReturnType<typeof boundedContext>;
+export function assertReadableSources(commands: Command[], state: WorkspaceState, scope: Scope) {
+  const context = boundedContext(state, scope);
+  for (const command of commands) {
+    if (command.action === 'workout.reorder') {
+      assert(
+        command.workouts.every((w) => context.workouts.some((c) => c.id === w.id)),
+        'out_of_scope',
+        'Reordering references a workout outside the grant.',
+        403,
+      );
+      continue;
+    }
+    if (command.action === 'racePlan.create')
+      assert(
+        command.values.eventId === scope.raceId,
+        'forbidden',
+        'This grant does not allow race plan changes for this race. Approve a new connection with this race selected.',
+        403,
+      );
+    if (!('id' in command)) continue;
+    const kind = command.action.split('.')[0],
+      items =
+        kind === 'plan'
+          ? context.plans
+          : kind === 'workout'
+            ? context.workouts
+            : kind === 'note'
+              ? context.notes
+              : kind === 'period'
+                ? context.periods
+                : kind === 'racePlan'
+                  ? (context.racePlans ?? [])
+                  : [];
+    assert(
+      items.some((i) => i.id === command.id),
+      'out_of_scope',
+      'The command references a source outside the granted context.',
+      403,
+    );
+    if (command.action === 'workout.duplicate') {
+      const source = state.workouts.find((w) => w.id === command.id)!;
+      assert(
+        scope.includeNotes ||
+          (!source.notes &&
+            !hasStepNotes(source.steps) &&
+            !hasExerciseInstructions(source.exercises)),
+        'forbidden',
+        'Duplicating this workout requires access to its notes.',
+        403,
+      );
+    }
+    if (command.action === 'plan.duplicate') {
+      const workouts = state.workouts.filter(
+        (w) => w.schedule.kind === 'plan' && w.schedule.planId === command.id,
+      );
+      const notes = state.notes.filter(
+        (w) => w.schedule.kind === 'plan' && w.schedule.planId === command.id,
+      );
+      assert(
+        workouts.every((w) => context.workouts.some((c) => c.id === w.id)) &&
+          notes.every((w) => context.notes.some((c) => c.id === w.id)),
+        'out_of_scope',
+        'Duplicating this plan requires access to every source record.',
+        403,
+      );
+      assert(
+        scope.includeNotes ||
+          (!state.plans.find((p) => p.id === command.id)?.description &&
+            workouts.every(
+              (w) => !w.notes && !hasStepNotes(w.steps) && !hasExerciseInstructions(w.exercises),
+            )),
+        'forbidden',
+        'Duplicating this plan requires access to its notes.',
+        403,
+      );
+    }
+  }
+}
+function assertEventCreation(change: EntityChange, after: WorkspaceState, scope: Scope) {
+  assert(
+    scope.allowEventCreation === true,
+    'forbidden',
+    'This grant does not allow creating races or goals. Approve a new connection with event creation enabled.',
+    403,
+  );
+  assert(
+    change.before === null && change.after !== null,
+    'forbidden',
+    'Agents may only create events, not update or delete them.',
+    403,
+  );
+  const event = change.after as TrainingEvent;
+  assert(
+    event.kind === 'race' || event.kind === 'goal',
+    'forbidden',
+    'Agents may only create races and dated goals.',
+    403,
+  );
+  assert(
+    event.date >= scope.from && event.date <= scope.to,
+    'out_of_scope',
+    'Event dates must stay within the proposal dates.',
+    403,
+  );
+  assert(
+    scope.includeNotes || event.notes === '',
+    'forbidden',
+    'Creating event notes requires notes access.',
+    403,
+  );
+  const title = (value: string) =>
+    value.trim().replace(/\s+/gu, ' ').toLowerCase().normalize('NFC');
+  assert(
+    !after.events.some(
+      (other) =>
+        other.id !== event.id &&
+        other.date === event.date &&
+        title(other.title) === title(event.title),
+    ),
+    'duplicate_event',
+    'An event with this title and date already exists. Use the existing event and submit a replacement proposal.',
+    409,
+  );
+}
+
+function assertPeriodChange(change: EntityChange, scope: Scope) {
+  assert(
+    scope.allowPhaseChanges === true,
+    'forbidden',
+    'This grant does not allow phase changes. Approve a new connection with phase changes enabled.',
+    403,
+  );
+  for (const period of [change.before, change.after] as (Period | null)[])
+    assert(
+      !period || (period.startDate >= scope.from && period.endDate <= scope.to),
+      'out_of_scope',
+      'Phases must stay within the proposal dates.',
+      403,
+    );
+}
+
+function assertRacePlanChange(change: EntityChange, after: WorkspaceState, scope: Scope) {
+  const racePlan = change.after as RacePlan;
+  const race = after.events.find((event) => event.id === racePlan.eventId)!;
+  assert(
+    race.date >= scope.from && race.date <= scope.to,
+    'out_of_scope',
+    'The race must be within the proposal dates.',
+    403,
+  );
+}
+
+export function assertBounded(
+  changes: EntityChange[],
+  before: WorkspaceState,
+  after: WorkspaceState,
+  scope: Scope,
+) {
+  for (const change of changes) {
+    if (change.entity === 'event') {
+      assertEventCreation(change, after, scope);
+      continue;
+    }
+    if (change.entity === 'period') {
+      assertPeriodChange(change, scope);
+      continue;
+    }
+    if (change.entity === 'racePlan') {
+      assertRacePlanChange(change, after, scope);
+      continue;
+    }
+    assert(
+      ['plan', 'workout', 'note'].includes(change.entity),
+      'forbidden',
+      'Agent changes are limited to pending plans, workouts and selected notes.',
+      403,
+    );
+    if (change.entity === 'note')
+      assert(scope.includeNotes, 'forbidden', 'This grant does not include notes.', 403);
+    for (const [value, state] of [
+      [change.before, before],
+      [change.after, after],
+    ] as const) {
+      if (!value) continue;
+      if (change.entity === 'plan') {
+        const plan = value as WorkspaceState['plans'][number];
+        assert(
+          plan.startDate !== null && plan.startDate >= scope.from && plan.startDate <= scope.to,
+          'out_of_scope',
+          'Plan dates must stay within the grant bounds.',
+          403,
+        );
+        // A plan update can affect every child, including records omitted by the context.
+        for (const item of [...state.workouts, ...state.notes].filter(
+          (w) => w.schedule.kind === 'plan' && w.schedule.planId === value.id,
+        )) {
+          const date = effectiveDate(item, state.plans);
+          assert(
+            date && date >= scope.from && date <= scope.to,
+            'out_of_scope',
+            'This plan includes records outside the grant bounds.',
+            403,
+          );
+        }
+      } else {
+        const date = effectiveDate(value as WorkspaceState['workouts'][number], state.plans);
+        assert(
+          date && date >= scope.from && date <= scope.to,
+          'out_of_scope',
+          'All affected records must remain within the grant dates.',
+          403,
+        );
+      }
+    }
+  }
+}

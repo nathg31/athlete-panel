@@ -1,0 +1,32 @@
+{
+  "id": "training",
+  "name": "Training",
+  "description": "Plans, workouts and recorded completion",
+  "version": "2.5.0",
+  "hostApi": "^1.3.0",
+  "dependencies": {},
+  "required": true,
+  "routes": [
+    {
+      "path": "/plans",
+      "title": "Training plans",
+      "icon": "Layers"
+    }
+  ],
+  "migrations": [
+    "migrations/001-initial.sql",
+    "migrations/002-identity-index.sql",
+    "migrations/003-history-reads.sql"
+  ],
+  "services": [],
+  "jobs": [],
+  "capabilities": [],
+  "client": "client.tsx",
+  "server": "server.ts",
+  "schema": "training",
+  "public": {
+    "client": "public/client.ts",
+    "shared": "public/shared.ts",
+    "server": "public/server.ts"
+  }
+}

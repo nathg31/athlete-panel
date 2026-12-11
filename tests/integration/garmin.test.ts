@@ -1,0 +1,1394 @@
+import { isolatedDatabaseUrl } from '../support/test-database';
+import { randomUUID } from 'node:crypto';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { closeDatabase, connection, transaction } from '../../packages/host/src/db';
+import { migrate } from '../../packages/host/src/migrations';
+import {
+  claimJob,
+  enqueue,
+  workerHeartbeat,
+  workerFailure,
+  type Job,
+} from '../../packages/host/src/jobs';
+import { loadWorkspace } from '../../instance/services';
+import { recordsRepository } from '../../plugins/activity-records/repository';
+import { mutate, undoChange } from '../../plugins/training/service';
+import {
+  configure,
+  disconnect,
+  getConfiguration,
+  runGarminJob,
+  status,
+  sync,
+  coveragePage,
+  scheduleRecent,
+  pause,
+} from '../../plugins/garmin/service';
+import {
+  createSyncCursor,
+  currentGarminDate,
+  type GarminSyncCursor,
+} from '../../plugins/garmin/sync';
+import { GARMIN_HEALTH_HISTORY_START } from '../../plugins/garmin/history-policy';
+import { HEALTH_STREAMS } from '../../plugins/garmin/normalize';
+import { GARMIN_ORIGIN, GARMIN_TOKEN_PATH } from '../../plugins/garmin/transport';
+import { contextForToken, createGrant, submitProposal } from '../../plugins/agent-bridge/service';
+import { readHistory } from '../../plugins/agent-bridge/history';
+
+// Pacing has dedicated transport unit coverage. Keep this DB suite deterministic and fast.
+vi.mock('../../plugins/garmin/transport', async (original) => {
+  const module = await original<typeof import('../../plugins/garmin/transport')>();
+  return {
+    ...module,
+    createGarminClient: (options: Parameters<typeof module.createGarminClient>[0]) =>
+      module.createGarminClient({ ...options, requestIntervalMs: 0 }),
+  };
+});
+
+const suppliedUrl = isolatedDatabaseUrl();
+const key = 'synthetic-personal-key-never-valid';
+const day = '2026-10-24';
+const activityRow = (overrides: Record<string, unknown> = {}) => ({
+  activityId: '9007199254740993123',
+  ownerId: '555',
+  activityName: 'Synthetic ride',
+  activityType: { typeKey: 'road_biking' },
+  startTimeGMT: `${day} 06:00:00`,
+  startTimeLocal: `${day} 08:00:00`,
+  duration: 3600,
+  distance: 20000,
+  ...overrides,
+});
+const token = () =>
+  `synthetic.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')}.not-a-signature`;
+const response = (body: unknown, status = 200, headers?: HeadersInit) =>
+  new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers });
+
+describe('durable Garmin worker with synthetic Personal API', () => {
+  let activities: Record<string, unknown>[];
+  let sleepRows: Record<string, unknown>[];
+  let tokenFailure: number | null;
+  let nextFailure: { status: number; headers?: HeadersInit } | null;
+  let blockActivity: (() => Promise<Response>) | null;
+  let emptyHistoricalIdentity: boolean;
+  let fetcher: ReturnType<typeof vi.fn>;
+  const originalEncryption = process.env.ENCRYPTION_KEY;
+
+  beforeAll(async () => {
+    await closeDatabase();
+    process.env.DATABASE_URL = suppliedUrl!;
+    process.env.ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
+    await migrate();
+  });
+  beforeEach(async () => {
+    await connection()`truncate host.jobs, host.proposals, agent_bridge.planning_reads,host.grants, host.changes, host.idempotency, athlete.records, training.records, activity_records.records, garmin.coverage, garmin.scan_state, garmin.scheduler, garmin.activity_matches`;
+    await connection()`delete from host.settings where key in ('garmin','garminToken','maintenance')`;
+    activities = [activityRow()];
+    sleepRows = [];
+    tokenFailure = null;
+    nextFailure = null;
+    blockActivity = null;
+    emptyHistoricalIdentity = false;
+    fetcher = vi.fn(async (input: URL | string, init: RequestInit) => {
+      const url = new URL(input);
+      // Fail closed: every request is intercepted, no fallback to the network exists.
+      if (url.origin !== GARMIN_ORIGIN)
+        throw new Error('Unexpected external origin in synthetic test');
+      if (url.pathname === GARMIN_TOKEN_PATH) {
+        expect(init.method).toBe('POST');
+        return tokenFailure ? response('sensitive upstream body', tokenFailure) : response(token());
+      }
+      expect(init.method).toBe('GET');
+      if (nextFailure) {
+        const failure = nextFailure;
+        nextFailure = null;
+        return response('sensitive upstream body', failure.status, failure.headers);
+      }
+      if (url.pathname.includes('/activities/search/')) {
+        if (blockActivity) return blockActivity();
+        const start = Number(url.searchParams.get('start') ?? 0);
+        const limit = Number(url.searchParams.get('limit') ?? 99);
+        return response(activities.slice(start, start + limit));
+      }
+      if (url.pathname.includes('dailySleepSummaries')) return response(sleepRows);
+      if (url.pathname.includes('/dailysummaries')) return response({ data: [] });
+      if (url.pathname.includes('/hrv/')) {
+        if (emptyHistoricalIdentity && url.pathname.endsWith('/2019-03-20'))
+          return response({ hrvSummaries: [] });
+        return response({ userProfilePk: '555', hrvSummaries: [] });
+      }
+      return response([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+  afterAll(async () => {
+    await closeDatabase();
+    if (originalEncryption === undefined) delete process.env.ENCRYPTION_KEY;
+    else process.env.ENCRYPTION_KEY = originalEncryption;
+  });
+
+  async function takeStep(): Promise<{ job: Job; saved: Record<string, any> }> {
+    await connection()`update host.jobs set next_run_at=now() where status='queued'`;
+    let job = await claimJob(randomUUID());
+    while (job?.kind === 'garmin-match-activities') {
+      await runGarminJob(job);
+      job = await claimJob(randomUUID());
+    }
+    expect(job).not.toBeNull();
+    await runGarminJob(job!);
+    const [saved] = await connection()`select * from host.jobs where id=${job!.id}`;
+    return { job: job!, saved };
+  }
+  async function bootstrap() {
+    await configure({ key, earliestDate: '2026-10-01' });
+    const cursor = createSyncCursor({
+      today: day,
+      earliestHealthDate: '2026-10-01',
+      timeZone: 'Europe/Paris',
+    });
+    const config = (await getConfiguration())!;
+    await connection()`update host.jobs set payload=${connection().json({ cursor, generation: config.generation })} where plugin_id='garmin'`;
+    const first = await takeStep();
+    expect(first.saved.payload.cursor.phase).toBe('recent-activities');
+    expect((await getConfiguration())?.accountId).toBe('555');
+    return first;
+  }
+  async function scheduleCursor(overrides: Partial<GarminSyncCursor>) {
+    const config = (await getConfiguration())!;
+    const cursor = {
+      ...createSyncCursor({
+        today: day,
+        earliestHealthDate: '2026-10-01',
+        accountId: '555',
+        timeZone: 'Europe/Paris',
+        mode: 'recent',
+      }),
+      ...overrides,
+    };
+    await transaction(async (tx) => {
+      await tx`update host.jobs set status='completed' where plugin_id='garmin' and kind='garmin-recent'`;
+      await enqueue(tx, 'garmin', 'garmin-recent', { cursor, generation: config.generation }, 30);
+    });
+  }
+
+  it('connects without a date and defaults full history to the internal boundary', async () => {
+    await configure({ key });
+    expect((await getConfiguration())?.earliestDate).toBe(GARMIN_HEALTH_HISTORY_START);
+    const [job] = await connection()`select id,payload from host.jobs where kind='garmin-history'`;
+    expect(job.payload.cursor.earliestHealthDate).toBe(GARMIN_HEALTH_HISTORY_START);
+    expect(job.payload.cursor).not.toHaveProperty('activityFrom');
+    expect((await sync({ mode: 'full' })).id).toBe(job.id);
+  });
+
+  it('keeps an active history review across an unchanged recent worker rescan', async () => {
+    activities = [
+      activityRow(),
+      activityRow({ activityId: '9007199254740993124' }),
+      activityRow({ activityId: '9007199254740993125' }),
+    ];
+    await bootstrap();
+    await takeStep();
+    await takeStep();
+    await connection()`update host.jobs set status='completed',lease_owner=null,lease_until=null where plugin_id='garmin'`;
+    await connection()`update garmin.coverage set scanned_at='2024-01-01T00:00:00Z' where scanned_at is not null`;
+    const { token: grantToken } = await createGrant({
+      label: 'Unchanged sync review',
+      version: 2,
+      planning: null,
+      history: { from: '2026-10-01', to: day, categories: ['activities'], weekStartsOn: 1 },
+    });
+    const first = await readHistory(grantToken, 'records', { category: 'activities', limit: 1 });
+    expect(first.nextCursor).not.toBeNull();
+    const input = { ...first.query, reviewToken: first.reviewToken, cursor: first.nextCursor! };
+    const expected = await readHistory(grantToken, 'records', input);
+    const coverageBefore = await readHistory(grantToken, 'records', {
+      category: 'coverage',
+      reviewToken: first.reviewToken,
+    });
+    await scheduleCursor({ phase: 'recent-activities' });
+    for (let page = 0; page < 2; page++) {
+      expect((await takeStep()).saved.status).toBe('queued');
+      expect((await readHistory(grantToken, 'records', input)).records).toEqual(expected.records);
+      expect(
+        (
+          await readHistory(grantToken, 'records', {
+            category: 'coverage',
+            reviewToken: first.reviewToken,
+          })
+        ).records,
+      ).toEqual(coverageBefore.records);
+    }
+    expect((await coveragePage({ filter: 'all' })).rows[0].lastScannedAt).not.toBe(
+      '2024-01-01T00:00:00.000Z',
+    );
+  });
+
+  it('schedules recent imports at the hourly boundary and preserves active retry work', async () => {
+    await configure({ key });
+    await scheduleRecent();
+    const [first] = await connection()`select id from host.jobs where kind='garmin-recent'`;
+    const started = Date.parse('2026-10-25T12:00:00.000Z');
+    await connection()`update host.jobs set status='completed',created_at=${new Date(started)} where id=${first.id}`;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(started + 3_599_999);
+    await scheduleRecent();
+    expect(await connection()`select id from host.jobs where kind='garmin-recent'`).toHaveLength(1);
+
+    clock.mockReturnValue(started + 3_600_000);
+    await Promise.all([scheduleRecent(), scheduleRecent()]);
+    const queued =
+      await connection()`select * from host.jobs where kind='garmin-recent' and status='queued'`;
+    expect(queued).toHaveLength(1);
+    expect(queued[0].payload.cursor.mode).toBe('recent');
+    expect(await connection()`select id from host.jobs where kind='garmin-recent'`).toHaveLength(2);
+
+    const retryAt = new Date(started + 10_800_000);
+    await connection()`update host.jobs set created_at=${new Date(started)},next_run_at=${retryAt},attempts=2,error='Synthetic throttling' where id=${queued[0].id}`;
+    clock.mockReturnValue(started + 7_200_000);
+    await scheduleRecent();
+    const active =
+      await connection()`select id,next_run_at,attempts from host.jobs where kind='garmin-recent' and status='queued'`;
+    expect(active).toHaveLength(1);
+    expect(active[0]).toMatchObject({ id: queued[0].id, next_run_at: retryAt, attempts: 2 });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('keeps automatic imports disabled when disconnected or paused', async () => {
+    await scheduleRecent();
+    expect(await connection()`select id from host.jobs where kind='garmin-recent'`).toHaveLength(0);
+    await configure({ key });
+    await pause({ paused: true });
+    await scheduleRecent();
+    expect(await connection()`select id from host.jobs where kind='garmin-recent'`).toHaveLength(0);
+    await pause({ paused: false });
+    await scheduleRecent();
+    expect(await connection()`select id from host.jobs where kind='garmin-recent'`).toHaveLength(1);
+    await disconnect();
+    await scheduleRecent();
+    expect(
+      await connection()`select id from host.jobs where kind='garmin-recent' and status in ('queued','running')`,
+    ).toHaveLength(0);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('schedules a new recent import an hour after the last one failed', async () => {
+    await bootstrap();
+    await scheduleRecent();
+    const [failing] =
+      await connection()`update host.jobs set attempts=7 where kind='garmin-recent' returning id,created_at`;
+    nextFailure = { status: 503 };
+    const { saved } = await takeStep();
+    expect(saved).toMatchObject({ id: failing.id, status: 'failed' });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(failing.created_at.getTime() + 3_599_999);
+    await scheduleRecent();
+    expect(await connection()`select id from host.jobs where kind='garmin-recent'`).toHaveLength(1);
+
+    clock.mockReturnValue(failing.created_at.getTime() + 3_600_000);
+    await scheduleRecent();
+    const recent =
+      await connection()`select id,status,payload from host.jobs where kind='garmin-recent' order by created_at`;
+    expect(recent.map((job) => [job.id, job.status])).toEqual([
+      [failing.id, 'failed'],
+      [expect.any(String), 'queued'],
+    ]);
+    expect(recent[1].payload.cursor.mode).toBe('recent');
+  });
+
+  it('waits 1, 1, 2, 4, 8, 16 then 24 hours after recent imports fail in a row', async () => {
+    await configure({ key });
+    const started = Date.parse('2026-10-25T12:00:00.000Z');
+    const clock = vi.spyOn(Date, 'now');
+    let createdAt = started;
+    for (const [failures, waitHours] of [
+      [1, 1],
+      [2, 2],
+      [3, 4],
+      [4, 8],
+      [5, 16],
+      [6, 24],
+      [7, 24],
+    ]) {
+      clock.mockReturnValue(createdAt);
+      await scheduleRecent();
+      await connection()`update host.jobs set status='failed',error='lease_expired',created_at=${new Date(createdAt)} where kind='garmin-recent' and status='queued'`;
+      expect(
+        await connection()`select id from host.jobs where kind='garmin-recent' and status='failed'`,
+      ).toHaveLength(failures);
+      clock.mockReturnValue(createdAt + waitHours * 3_600_000 - 1);
+      await scheduleRecent();
+      expect(
+        await connection()`select id from host.jobs where kind='garmin-recent' and status='queued'`,
+      ).toHaveLength(0);
+      createdAt += waitHours * 3_600_000;
+    }
+    clock.mockReturnValue(createdAt);
+    await scheduleRecent();
+    await connection()`update host.jobs set status='completed',created_at=${new Date(createdAt)} where kind='garmin-recent' and status='queued'`;
+    clock.mockReturnValue(createdAt + 3_600_000);
+    await scheduleRecent();
+    expect(
+      await connection()`select id from host.jobs where kind='garmin-recent' and status='queued'`,
+    ).toHaveLength(1);
+  });
+
+  it('does not reschedule a recent import while it is still running after a failure', async () => {
+    await configure({ key });
+    const started = Date.parse('2026-10-25T12:00:00.000Z');
+    await connection()`insert into host.jobs(id,plugin_id,kind,status,payload,created_at) values(${randomUUID()},'garmin','garmin-recent','failed','{}',${new Date(started)})`;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(started + 3_600_000);
+    await scheduleRecent();
+    const running =
+      await connection()`update host.jobs set status='running',lease_owner='worker',lease_until=now()+interval '3 minutes',created_at=${new Date(started + 3_600_000)} where kind='garmin-recent' and status='queued' returning id`;
+    expect(running).toHaveLength(1);
+    clock.mockReturnValue(started + 10 * 3_600_000);
+    await Promise.all([scheduleRecent(), scheduleRecent()]);
+    expect(
+      await connection()`select id,status from host.jobs where kind='garmin-recent' and status<>'failed'`,
+    ).toEqual([{ id: running[0]!.id, status: 'running' }]);
+  });
+
+  it.each([
+    [
+      'a revoked key',
+      () => {
+        nextFailure = { status: 401 };
+        tokenFailure = 401;
+      },
+      "Garmin couldn't accept this key. Create or check your Personal API key, then try again.",
+    ],
+    [
+      'another Garmin account',
+      () => {
+        activities = [activityRow({ ownerId: '999' })];
+      },
+      'This instance is already linked to another Garmin account. Use a key for the same account.',
+    ],
+  ])('stops recent imports after %s until the owner acts', async (_reason, fail, message) => {
+    await bootstrap();
+    await scheduleRecent();
+    const [failing] =
+      await connection()`select id,created_at from host.jobs where kind='garmin-recent'`;
+    fail();
+    const { saved } = await takeStep();
+    expect(saved).toMatchObject({ id: failing.id, status: 'failed' });
+    vi.spyOn(Date, 'now').mockReturnValue(failing.created_at.getTime() + 48 * 3_600_000);
+    await scheduleRecent();
+    expect(
+      await connection()`select id from host.jobs where kind='garmin-recent' and id<>${failing.id}`,
+    ).toHaveLength(0);
+    expect(await status(false)).toMatchObject({ paused: true, status: message });
+  });
+
+  it('expands legacy history without replacing credentials or resetting progress', async () => {
+    const first = await bootstrap();
+    await connection()`update host.settings set value=jsonb_set(value,'{earliestDate}','"2026-01-01"'::jsonb) where key='garmin'`;
+    const before = (await getConfiguration())!;
+    const { saved } = await takeStep();
+    const result = await sync({ mode: 'full', from: '2026-01-01' }); // stale UI field is ignored
+    expect(result.id).toBe(first.job.id);
+    const [after] = await connection()`select payload from host.jobs where id=${result.id}`;
+    expect(after.payload.cursor).toEqual({
+      ...saved.payload.cursor,
+      earliestHealthDate: GARMIN_HEALTH_HISTORY_START,
+    });
+    expect(await getConfiguration()).toEqual({
+      ...before,
+      earliestDate: GARMIN_HEALTH_HISTORY_START,
+    });
+    expect((await loadWorkspace()).activities).toHaveLength(1);
+  });
+
+  it('starts an expanded job after a completed legacy import without touching imported data', async () => {
+    await bootstrap();
+    await takeStep();
+    const before = await loadWorkspace();
+    await connection()`update host.jobs set status='completed' where plugin_id='garmin'`;
+    await connection()`update host.settings set value=jsonb_set(value,'{earliestDate}','"2026-01-01"'::jsonb) where key='garmin'`;
+    const result = await sync({ mode: 'full' });
+    const [job] = await connection()`select payload from host.jobs where id=${result.id}`;
+    expect(job.payload.cursor).toMatchObject({
+      phase: 'identity',
+      earliestHealthDate: GARMIN_HEALTH_HISTORY_START,
+    });
+    expect(await loadWorkspace()).toEqual(before);
+    await expect(sync({ mode: 'full', to: day })).rejects.toMatchObject({ code: 'invalid_range' });
+  });
+
+  it.each([false, true])(
+    'does not let an in-flight response overwrite an expanded checkpoint (failure=%s)',
+    async (failed) => {
+      await bootstrap();
+      await connection()`update host.jobs set next_run_at=now() where status='queued'`;
+      const job = (await claimJob('worker-before-expansion'))!;
+      let release!: (value: Response) => void;
+      let requested!: () => void;
+      const started = new Promise<void>((resolve) => {
+        requested = resolve;
+      });
+      blockActivity = async () => {
+        requested();
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      };
+      const pending = runGarminJob(job);
+      await started;
+      expect((await sync({ mode: 'full' })).id).toBe(job.id);
+      release(failed ? response('private upstream detail', 500) : response(activities));
+      await pending;
+      const [saved] =
+        await connection()`select status,payload,error,lease_owner from host.jobs where id=${job.id}`;
+      expect(saved).toMatchObject({ status: 'queued', error: null, lease_owner: null });
+      expect(saved.payload.cursor).toEqual({
+        ...job.payload.cursor,
+        earliestHealthDate: GARMIN_HEALTH_HISTORY_START,
+      });
+      expect((await loadWorkspace()).activities).toHaveLength(0);
+      expect((await getConfiguration())?.lastError).toBeNull();
+    },
+  );
+
+  it('commits imported records, account binding and checkpoint together with encrypted credentials', async () => {
+    await bootstrap();
+    const { saved } = await takeStep();
+    const state = await loadWorkspace();
+    expect(state.activities).toHaveLength(1);
+    expect(state.activities[0]).toMatchObject({
+      externalId: '555:9007199254740993123',
+      revision: 1,
+      durationSeconds: 3600,
+      localDate: day,
+      provenance: { sourceAccountId: '555', source: 'activities' },
+    });
+    expect(saved.payload.cursor.activityOffset).toBe(1);
+    expect(saved.status).toBe('queued');
+    const stored =
+      await connection()`select key,value from host.settings where key in ('garmin','garminToken')`;
+    expect(JSON.stringify(stored)).not.toContain(key);
+    expect(JSON.stringify(stored)).not.toContain('not-a-signature');
+    expect(await status()).toMatchObject({ connected: true, verified: true });
+  });
+
+  it('replays the same import without duplicates and refreshes linked actuals on provider correction', async () => {
+    await bootstrap();
+    await takeStep();
+    const before = (await loadWorkspace()).activities[0];
+    await scheduleCursor({ phase: 'recent-activities' });
+    await takeStep();
+    let state = await loadWorkspace();
+    expect(state.activities).toHaveLength(1);
+    expect(state.activities[0].revision).toBe(1);
+    const workoutId = randomUUID();
+    await mutate({
+      idempotencyKey: randomUUID(),
+      commands: [
+        {
+          action: 'workout.create',
+          values: {
+            id: workoutId,
+            title: 'Planned ride',
+            sport: 'cycling',
+            schedule: { kind: 'independent', date: day },
+          },
+        },
+        {
+          action: 'workout.complete',
+          id: workoutId,
+          expectedRevision: 1,
+          values: {
+            status: 'partial',
+            performedDate: day,
+            reason: 'Fatigue',
+            notes: 'Preserve this annotation',
+            rpe: 7,
+          },
+        },
+        { action: 'workout.link', id: workoutId, expectedRevision: 1, activityId: before.id },
+      ],
+    });
+    const { token } = await createGrant({ label: 'Plan around ride', from: day, to: day });
+    const { contextDigest } = await contextForToken(token);
+    activities = [
+      activityRow({
+        duration: 4200,
+        distance: 22000,
+        trainingStressScore: 0,
+        intensityFactor: 1.1,
+        normPower: 230,
+        activityType: { typeKey: 'gravel_cycling' },
+      }),
+    ];
+    await connection()`update host.jobs set status='completed',lease_owner=null,lease_until=null where plugin_id='garmin'`;
+    await sync({ mode: 'full', from: day, to: day, scope: 'activities' });
+    fetcher.mockClear();
+    await takeStep();
+    await takeStep();
+    await takeStep();
+    expect(fetcher.mock.calls.every(([url]) => String(url).includes('/activities/search/'))).toBe(
+      true,
+    );
+    state = await loadWorkspace();
+    expect(state.activities).toHaveLength(1);
+    expect(state.activities[0]).toMatchObject({
+      id: before.id,
+      revision: 2,
+      durationSeconds: 4200,
+      trainingStressScore: 0,
+      intensityFactor: 1.1,
+      normalizedPowerWatts: 230,
+      sportSubgroup: 'gravel_cycling',
+    });
+    expect(state.workouts[0].completion).toMatchObject({
+      source: 'garmin',
+      status: 'partial',
+      reason: 'Fatigue',
+      notes: 'Preserve this annotation',
+      rpe: 7,
+      durationSeconds: 4200,
+      distanceMeters: 22000,
+    });
+    expect(state.workouts[0].revision).toBe(2);
+    await expect(
+      submitProposal(token, {
+        commands: [{ action: 'plan.create', values: { title: 'Ride plan', startDate: day } }],
+        summary: 'Plan around ride',
+        contextDigest,
+        idempotencyKey: randomUUID(),
+      }),
+    ).rejects.toMatchObject({ code: 'stale_context', status: 409 });
+  });
+
+  it('fills elevation loss, max heart rate and zones on an older activity through an activities refresh', async () => {
+    await bootstrap();
+    await takeStep();
+    await connection()`update activity_records.records set data = data - 'elevationLossMeters' - 'maxHeartRateBpm' - 'heartRateZoneSeconds' where kind='activity'`;
+    const before = (await loadWorkspace()).activities[0];
+    expect(before).not.toHaveProperty('elevationLossMeters');
+    const workoutId = randomUUID();
+    await mutate({
+      idempotencyKey: randomUUID(),
+      commands: [
+        {
+          action: 'workout.create',
+          values: {
+            id: workoutId,
+            title: 'Planned ride',
+            sport: 'cycling',
+            schedule: { kind: 'independent', date: day },
+          },
+        },
+        { action: 'workout.link', id: workoutId, expectedRevision: 1, activityId: before.id },
+      ],
+    });
+    const refreshActivities = async () => {
+      await connection()`update host.jobs set status='completed',lease_owner=null,lease_until=null where plugin_id='garmin'`;
+      await sync({ mode: 'full', from: day, to: day, scope: 'activities' });
+      await takeStep();
+      await takeStep();
+      await takeStep();
+      return loadWorkspace();
+    };
+
+    let state = await refreshActivities();
+    expect(state.activities[0]).toMatchObject({
+      id: before.id,
+      revision: before.revision + 1,
+      elevationLossMeters: null,
+      maxHeartRateBpm: null,
+      heartRateZoneSeconds: null,
+    });
+    expect(state.workouts[0].revision).toBe(1);
+
+    activities = [
+      activityRow({
+        elevationLoss: 640,
+        maxHR: 181,
+        hrTimeInZone_1: 900,
+        hrTimeInZone_2: 1800,
+        hrTimeInZone_3: 700,
+        hrTimeInZone_4: 200,
+        hrTimeInZone_5: 0,
+      }),
+    ];
+    state = await refreshActivities();
+    expect(state.activities).toHaveLength(1);
+    expect(state.activities[0]).toMatchObject({
+      id: before.id,
+      revision: before.revision + 2,
+      elevationLossMeters: 640,
+      maxHeartRateBpm: 181,
+      heartRateZoneSeconds: [900, 1800, 700, 200, 0],
+    });
+    expect(state.workouts[0].revision).toBe(1);
+
+    activities = [activityRow({ duration: 4200 })];
+    state = await refreshActivities();
+    expect(state.workouts[0]).toMatchObject({
+      revision: 2,
+      completion: { durationSeconds: 4200 },
+    });
+  });
+
+  it.each(['activities', 'health', 'both'] as const)(
+    'rejects unbounded %s refreshes before changing recovery state or queuing work',
+    async (scope) => {
+      await bootstrap();
+      const jobs = await connection()`select * from host.jobs order by id`;
+      const scans = await connection()`select * from garmin.scan_state order by stream`;
+      for (const dates of [{}, { from: day }])
+        await expect(sync({ mode: 'full', scope, ...dates })).rejects.toMatchObject({
+          code: 'invalid_range',
+        });
+      expect(await connection()`select * from host.jobs order by id`).toEqual(jobs);
+      expect(await connection()`select * from garmin.scan_state order by stream`).toEqual(scans);
+    },
+  );
+
+  it.each([{ stream: 'sleep' }, { scope: 'health' }])(
+    'uses current health for old-period identity and credential re-verification: %j',
+    async (selection) => {
+      await bootstrap();
+      await connection()`update host.jobs set status='completed',lease_owner=null,lease_until=null`;
+      emptyHistoricalIdentity = true;
+      const requested = await sync({
+        mode: 'full',
+        from: '2019-03-01',
+        to: '2019-03-20',
+        ...selection,
+      });
+      fetcher.mockClear();
+      const first = await takeStep();
+      expect(first.saved.id).toBe(requested.id);
+      expect(first.saved.payload.cursor).toMatchObject({
+        phase: 'recent-health',
+        today: '2019-03-20',
+      });
+      await connection()`update host.settings set value=value || ${connection().json({ generation: randomUUID() })} where key='garmin'`;
+      const second = await takeStep();
+      expect(second.saved.error).toBeNull();
+      expect(second.saved.payload.cursor.today).toBe('2019-03-20');
+      const paths = fetcher.mock.calls.map(([url]) => new URL(String(url)));
+      expect(paths.some((url) => url.pathname.includes('/activities/'))).toBe(false);
+      const probes = paths.filter((url) => url.pathname.includes('/hrv/'));
+      expect(probes).toHaveLength(2);
+      expect(probes.every((url) => url.pathname.endsWith('/' + currentGarminDate()))).toBe(true);
+      expect(
+        paths.some(
+          (url) =>
+            url.pathname.includes('dailySleepSummaries') &&
+            url.searchParams.get('endDate') === '2019-03-20',
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it.each(['activities', 'health', 'both'] as const)(
+    'resumes matching %s refreshes, rejects conflicting scope and limits credential re-verification',
+    async (scope) => {
+      await bootstrap();
+      await connection()`update host.jobs set status='completed',lease_owner=null,lease_until=null`;
+      const input = { mode: 'full', from: day, to: day, scope };
+      const first = await sync(input);
+      expect((await sync(input)).id).toBe(first.id);
+      await connection()`update host.jobs set status='disabled' where id=${first.id}`;
+      expect(await sync(input)).toEqual({ id: first.id, status: 'disabled' });
+      await expect(
+        sync({ ...input, scope: scope === 'activities' ? 'health' : 'activities' }),
+      ).rejects.toMatchObject({ code: 'import_busy' });
+      await expect(sync({ ...input, stream: 'activities' })).rejects.toMatchObject({
+        code: 'invalid_range',
+      });
+      await expect(sync({ mode: 'recent', scope })).rejects.toMatchObject({
+        code: 'invalid_range',
+      });
+      await connection()`update host.jobs set status='queued' where id=${first.id}`;
+      const { saved } = await takeStep();
+      await connection()`update host.jobs set status='failed',attempts=8 where id=${first.id}`;
+      expect((await sync(input)).id).toBe(first.id);
+      expect(
+        (await connection()`select payload from host.jobs where id=${first.id}`)[0].payload,
+      ).toEqual(saved.payload);
+      // A replaced generation must reverify within scope before resuming the stored data phase.
+      await connection()`update host.settings set value=value || ${connection().json({ generation: randomUUID() })} where key='garmin'`;
+      fetcher.mockClear();
+      await takeStep();
+      const paths = fetcher.mock.calls
+        .map(([url]) => new URL(String(url)).pathname)
+        .filter((path) => path !== GARMIN_TOKEN_PATH);
+      expect(paths.length).toBeGreaterThan(0);
+      if (scope === 'activities')
+        expect(paths.every((path) => path.includes('/activities/search/'))).toBe(true);
+      if (scope === 'health')
+        expect(paths.every((path) => !path.includes('/activities/search/'))).toBe(true);
+    },
+  );
+
+  it.each([200, 500])(
+    'discards a %s response already in flight when reconciliation is retired',
+    async (responseStatus) => {
+      const first = await bootstrap();
+      let release!: (response: Response) => void;
+      let started!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      blockActivity = () =>
+        new Promise<Response>((resolve) => {
+          release = resolve;
+          started();
+        });
+      await connection()`update host.jobs set next_run_at=now() where id=${first.job.id}`;
+      const job = (await claimJob('inflight'))!;
+      const running = runGarminJob(job);
+      await pending;
+      // Model a request dispatched by the previous handler before the retirement policy took effect.
+      await connection()`update host.jobs set kind='garmin-reconcile' where id=${job.id}`;
+      const configBefore = await getConfiguration();
+      await scheduleRecent();
+      release(response(responseStatus === 200 ? activities : 'upstream failure', responseStatus));
+      await running;
+      expect((await connection()`select status from host.jobs where id=${job.id}`)[0].status).toBe(
+        'cancelled',
+      );
+      expect((await loadWorkspace()).activities).toHaveLength(0);
+      expect(await connection()`select * from garmin.coverage`).toHaveLength(0);
+      expect(await getConfiguration()).toEqual(configBefore);
+    },
+  );
+
+  it('finds a moved unlinked activity by stable identity without reading the complete imported history', async () => {
+    await bootstrap();
+    await takeStep();
+    const before = (await loadWorkspace()).activities[0];
+    activities = [
+      activityRow({
+        startTimeGMT: '2026-11-04 06:00:00',
+        startTimeLocal: '2026-11-04 07:00:00',
+        duration: 4200,
+      }),
+    ];
+    await scheduleCursor({
+      phase: 'recent-activities',
+      today: '2026-11-04',
+      windowEnd: '2026-11-04',
+    });
+    const fullRead = vi.spyOn(recordsRepository, 'list');
+    try {
+      const { saved } = await takeStep();
+      expect(saved.status).toBe('queued');
+      expect(fullRead).not.toHaveBeenCalled();
+    } finally {
+      fullRead.mockRestore();
+    }
+    const state = await loadWorkspace();
+    expect(state.activities).toHaveLength(1);
+    expect(state.activities[0]).toMatchObject({
+      id: before.id,
+      externalId: before.externalId,
+      revision: 2,
+      localDate: '2026-11-04',
+      durationSeconds: 4200,
+    });
+  });
+
+  it('imports selected sleep metrics with null/zero distinction and stable metric identities', async () => {
+    await bootstrap();
+    sleepRows = [
+      {
+        calendarDate: day,
+        sleepTimeSeconds: 28800,
+        deepSleepSeconds: 0,
+        lightSleepSeconds: 22000,
+        remSleepSeconds: null,
+        sleepScores: { overall: { value: 80 } },
+      },
+    ];
+    await scheduleCursor({ phase: 'recent-health', healthStreamIndex: 0, windowEnd: day });
+    await takeStep();
+    let state = await loadWorkspace();
+    expect(state.health).toHaveLength(6);
+    expect(state.health.find((record) => record.metric === 'sleepDeepSeconds')?.value).toBe(0);
+    expect(state.health.find((record) => record.metric === 'sleepRemSeconds')?.value).toBeNull();
+    expect(new Set(state.health.map((record) => record.externalId)).size).toBe(6);
+    await scheduleCursor({ phase: 'recent-health', healthStreamIndex: 0, windowEnd: day });
+    await takeStep();
+    state = await loadWorkspace();
+    expect(state.health).toHaveLength(6);
+    expect(state.health.every((record) => record.revision === 1)).toBe(true);
+    expect(
+      (await status()).coverage.some(
+        (record) => record.stream === 'sleep' && record.status === 'partial',
+      ),
+    ).toBe(true);
+  });
+
+  it('rejects a provider subgroup correction atomically when it would invalidate a confirmed link', async () => {
+    await bootstrap();
+    await takeStep();
+    const activity = (await loadWorkspace()).activities[0];
+    const workoutId = randomUUID();
+    await mutate({
+      idempotencyKey: randomUUID(),
+      commands: [
+        {
+          action: 'workout.create',
+          values: {
+            id: workoutId,
+            title: 'Confirmed cycling session',
+            sport: 'cycling',
+            sportSubgroup: 'road_biking',
+            schedule: { kind: 'independent', date: day },
+          },
+        },
+        { action: 'workout.link', id: workoutId, expectedRevision: 1, activityId: activity.id },
+      ],
+    });
+    const before = await loadWorkspace();
+    activities = [activityRow({ activityType: { typeKey: 'gravel_cycling' } })];
+    await scheduleCursor({ phase: 'recent-activities' });
+    const { job, saved } = await takeStep();
+    expect(saved.status).toBe('failed');
+    expect(saved.payload.cursor).toEqual(job.payload.cursor);
+    expect(await loadWorkspace()).toEqual(before);
+    expect((await status()).lastError).toMatch(/link|validation/i);
+  });
+
+  it('commits valid neighbours with rejection diagnostics and clears them after a repaired scan', async () => {
+    await bootstrap();
+    activities = [
+      activityRow(),
+      activityRow({ activityId: '9007199254740993124', startTimeGMT: 'invalid' }),
+    ];
+    const { saved } = await takeStep();
+    expect(saved.status).toBe('queued');
+    expect(saved.payload.cursor.activityOffset).toBe(2);
+    expect((await loadWorkspace()).activities).toHaveLength(1);
+    const rejected = await coveragePage({ filter: 'rejected' });
+    expect(rejected.rows[0]).toMatchObject({
+      status: 'partial',
+      scanState: 'in-progress',
+      rejectedRecords: 1,
+    });
+    expect(rejected.rows[0].diagnostics[0].fields).toEqual(['startTimeGMT']);
+    expect(JSON.stringify(rejected.rows[0].diagnostics)).not.toContain('Synthetic ride');
+    await takeStep();
+    expect((await coveragePage({ filter: 'rejected' })).rows[0].scanState).toBe('scanned');
+    await connection()`update host.jobs set status='completed',lease_owner=null,lease_until=null where plugin_id='garmin'`;
+    activities[1] = activityRow({ activityId: '9007199254740993124' });
+    await sync({
+      mode: 'full',
+      from: rejected.rows[0].from,
+      to: rejected.rows[0].to,
+      stream: 'activities',
+    });
+    await takeStep();
+    await takeStep();
+    // A partial replacement does not erase the prior completed scan's diagnostics.
+    expect((await coveragePage({ filter: 'rejected' })).rows[0].rejectedRecords).toBe(1);
+    await takeStep();
+    expect((await coveragePage({ filter: 'rejected' })).total).toBe(0);
+    expect((await loadWorkspace()).activities).toHaveLength(2);
+  });
+
+  it('persists throttled retry timing without advancing the checkpoint or exposing responses', async () => {
+    await bootstrap();
+    nextFailure = { status: 429, headers: { 'Retry-After': '125' } };
+    const started = Date.now();
+    const { job, saved } = await takeStep();
+    expect(saved.status).toBe('queued');
+    expect(saved.attempts).toBe(1);
+    expect(saved.payload.cursor).toEqual(job.payload.cursor);
+    expect(new Date(saved.next_run_at).getTime()).toBeGreaterThanOrEqual(started + 124000);
+    expect(saved.error).not.toContain('sensitive');
+    expect((await loadWorkspace()).activities).toHaveLength(0);
+  });
+
+  it('records the exact failed sleep window and resumes it without restarting historical traversal', async () => {
+    const first = await bootstrap();
+    const config = (await getConfiguration())!;
+    const cursor: GarminSyncCursor = {
+      ...first.saved.payload.cursor,
+      phase: 'history-health',
+      earliestHealthDate: '2026-01-01',
+      windowEnd: '2026-08-22',
+      healthStreamIndex: 0,
+    };
+    await connection()`update host.jobs set payload=${connection().json({ cursor, generation: config.generation })} where id=${first.job.id}`;
+    nextFailure = { status: 400 };
+    const failed = await takeStep();
+    expect(failed.saved.status).toBe('failed');
+    expect(failed.saved.payload.cursor).toEqual(cursor);
+    const failedCoverage =
+      await connection()`select stream,start_date::text as "from",end_date::text as "to",status,missing_days,unknown_metrics from garmin.coverage`;
+    expect(failedCoverage).toEqual([
+      {
+        stream: 'sleep',
+        from: '2026-07-26',
+        to: '2026-08-22',
+        status: 'failed',
+        missing_days: 28,
+        unknown_metrics: 168,
+      },
+    ]);
+    const sleepCall = fetcher.mock.calls.find(([url]) =>
+      String(url).includes('dailySleepSummaries'),
+    );
+    expect(new URL(String(sleepCall?.[0])).searchParams.get('startDate')).toBe('2026-07-26');
+    expect(new URL(String(sleepCall?.[0])).searchParams.get('endDate')).toBe('2026-08-22');
+
+    // A prior matching failure must not displace the most recent saved checkpoint.
+    await connection()`insert into host.jobs(id,plugin_id,kind,status,payload,updated_at) values(${randomUUID()},'garmin','garmin-history','failed',${connection().json({ cursor: { ...cursor, phase: 'history-activities' }, generation: config.generation })},now()-interval '1 day')`;
+    const resumed = await sync({ mode: 'full', from: '2026-01-01' });
+    expect(resumed).toEqual({ id: first.job.id, status: 'queued' });
+    const [queued] =
+      await connection()`select payload,attempts,error from host.jobs where id=${resumed.id}`;
+    expect(queued.payload.cursor).toEqual({
+      ...cursor,
+      earliestHealthDate: GARMIN_HEALTH_HISTORY_START,
+    });
+    expect(queued.attempts).toBe(0);
+    expect(queued.error).toBeNull();
+
+    // Backward compatibility: the old phase-key row must disappear on this same window's success.
+    await connection()`insert into garmin.coverage(stream,start_date,end_date,status,error) values('history-health','2026-01-01','2026-08-22','failed','Synthetic legacy error')`;
+    sleepRows = [
+      {
+        id: null,
+        calendarDate: null,
+        sleepTimeSeconds: null,
+        sleepStartTimestampGMT: null,
+        sleepEndTimestampGMT: null,
+        deviceRemCapable: true,
+        retro: false,
+        sleepNeed: {},
+        nextSleepNeed: {},
+        napTimeSeconds: 0,
+        dailyNapDTOS: [],
+      },
+      {
+        calendarDate: '2026-08-22',
+        sleepTimeSeconds: 28800,
+        deepSleepSeconds: 0,
+        lightSleepSeconds: 22000,
+        remSleepSeconds: null,
+        awakeSleepSeconds: 0,
+        sleepScores: { overall: { value: 80 } },
+      },
+    ];
+    const successful = await takeStep();
+    expect(successful.job.id).toBe(first.job.id);
+    expect(successful.saved.payload.cursor).toMatchObject({
+      phase: 'history-health',
+      windowEnd: '2026-08-22',
+      healthStreamIndex: 1,
+    });
+    expect((await getConfiguration())?.lastError).toBeNull();
+    const coverage =
+      await connection()`select stream,start_date::text as "from",end_date::text as "to",status,records,error,missing_days,unknown_metrics from garmin.coverage`;
+    expect(coverage).toEqual([
+      {
+        stream: 'sleep',
+        from: '2026-07-26',
+        to: '2026-08-22',
+        status: 'partial',
+        records: 6,
+        error: null,
+        missing_days: 27,
+        unknown_metrics: 163,
+      },
+    ]);
+    expect((await loadWorkspace()).health).toHaveLength(6);
+    expect(
+      (await loadWorkspace()).health.find((record) => record.metric === 'sleepRemSeconds')?.value,
+    ).toBeNull();
+  });
+
+  it('reuses only the matching targeted scope and rejects a different active range', async () => {
+    await bootstrap();
+    await connection()`update host.jobs set status='completed' where plugin_id='garmin'`;
+    const original = await sync({ mode: 'full', from: '2026-07-01', to: '2026-08-31' });
+    await connection()`update host.jobs set status='failed',attempts=8,error='Synthetic exhaustion',payload=jsonb_set(payload,'{cursor,phase}','"history-health"'::jsonb) where id=${original.id}`;
+    const [before] = await connection()`select payload from host.jobs where id=${original.id}`;
+    const different = await sync({ mode: 'full', from: '2026-06-01', to: '2026-08-31' });
+    expect(different.id).not.toBe(original.id);
+    await expect(
+      sync({ mode: 'full', from: '2026-07-01', to: '2026-08-31' }),
+    ).rejects.toMatchObject({ code: 'import_busy' });
+    await connection()`update host.jobs set status='completed' where id=${different.id}`;
+    const resumed = await sync({ mode: 'full', from: '2026-07-01', to: '2026-08-31' });
+    expect(resumed.id).toBe(original.id);
+    expect(
+      (await connection()`select payload from host.jobs where id=${original.id}`)[0].payload,
+    ).toEqual(before.payload);
+    expect(await sync({ mode: 'full', from: '2026-07-01', to: '2026-08-31' })).toEqual(resumed);
+    await expect(
+      sync({ mode: 'full', from: '2026-07-01', to: '2026-08-30' }),
+    ).rejects.toMatchObject({ code: 'import_busy' });
+    await expect(sync({ mode: 'full', from: '2026-07-01' })).rejects.toMatchObject({
+      code: 'import_busy',
+    });
+  });
+
+  it('does not resume a failed recent import whose end date belongs to an older week', async () => {
+    await bootstrap();
+    const config = (await getConfiguration())!;
+    const staleId = randomUUID();
+    const cursor = {
+      ...createSyncCursor({
+        today: '2020-01-10',
+        earliestHealthDate: '2019-01-01',
+        mode: 'recent',
+        accountId: '555',
+      }),
+      phase: 'recent-health',
+    };
+    await connection()`insert into host.jobs(id,plugin_id,kind,status,payload) values(${staleId},'garmin','garmin-recent','failed',${connection().json({ cursor, generation: config.generation })})`;
+    const fresh = await sync({ mode: 'recent', from: '2019-01-01' });
+    expect(fresh.id).not.toBe(staleId);
+    expect((await connection()`select status from host.jobs where id=${staleId}`)[0].status).toBe(
+      'failed',
+    );
+    expect(
+      (await connection()`select payload from host.jobs where id=${fresh.id}`)[0].payload.cursor
+        .today,
+    ).not.toBe('2020-01-10');
+  });
+
+  it('removes credentials while retaining history, then blocks a replacement key for another account', async () => {
+    await bootstrap();
+    await takeStep();
+    const initial = (await loadWorkspace()).activities;
+    await disconnect();
+    expect((await status()).connected).toBe(false);
+    expect(
+      await connection()`select value from host.settings where key='garminToken'`,
+    ).toHaveLength(0);
+    expect((await loadWorkspace()).activities).toEqual(initial);
+    activities = [activityRow({ ownerId: '999' })];
+    await configure({ key: 'different-synthetic-personal-key', earliestDate: '2026-10-01' });
+    await takeStep();
+    expect((await getConfiguration())?.paused).toBe(true);
+    expect((await getConfiguration())?.accountId).toBe('555');
+    expect((await loadWorkspace()).activities).toEqual(initial);
+  });
+
+  it('rejects expired/revoked credentials while preserving durable imported data', async () => {
+    await bootstrap();
+    await takeStep();
+    const initial = (await loadWorkspace()).activities;
+    tokenFailure = 401;
+    await configure({ key: 'revoked-synthetic-personal-key', earliestDate: '2026-10-01' });
+    await takeStep();
+    expect((await getConfiguration())?.paused).toBe(true);
+    expect((await loadWorkspace()).activities).toEqual(initial);
+    expect((await status()).lastError).not.toContain('sensitive');
+  });
+
+  it('removes a legacy cutoff on key replacement while preserving the active checkpoint', async () => {
+    await bootstrap();
+    await takeStep();
+    const [before] =
+      await connection()`select id,payload from host.jobs where kind='garmin-history' and status='queued'`;
+    expect(before.payload.cursor.activityOffset).toBe(1);
+    await configure({ key: 'replacement-synthetic-personal-key', earliestDate: '2020-01-01' });
+    const [after] =
+      await connection()`select id,payload from host.jobs where kind='garmin-history' and status='queued'`;
+    expect(after.id).toBe(before.id);
+    expect(after.payload.cursor.activityOffset).toBe(1);
+    expect(after.payload.cursor.earliestHealthDate).toBe(GARMIN_HEALTH_HISTORY_START);
+    expect((await loadWorkspace()).activities).toHaveLength(1);
+  });
+
+  it('discards a successful response after losing the worker lease', async () => {
+    await bootstrap();
+    await connection()`update host.jobs set next_run_at=now() where status='queued'`;
+    const job = (await claimJob('worker-old'))!;
+    let release!: (response: Response) => void;
+    let requested!: () => void;
+    const started = new Promise<void>((resolve) => {
+      requested = resolve;
+    });
+    blockActivity = async () => {
+      requested();
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+    };
+    const running = runGarminJob(job);
+    await started;
+    await connection()`update host.jobs set lease_owner='worker-new' where id=${job.id}`;
+    release(response(activities));
+    await running;
+    expect((await loadWorkspace()).activities).toHaveLength(0);
+    const [saved] = await connection()`select * from host.jobs where id=${job.id}`;
+    expect(saved.lease_owner).toBe('worker-new');
+    expect(saved.payload.cursor).toEqual(job.payload.cursor);
+  });
+
+  it('discards a failed response after losing the worker lease without changing connection status', async () => {
+    await bootstrap();
+    await connection()`update host.jobs set next_run_at=now() where status='queued'`;
+    const job = (await claimJob('worker-old'))!;
+    let release!: (response: Response) => void;
+    let requested!: () => void;
+    const started = new Promise<void>((resolve) => {
+      requested = resolve;
+    });
+    blockActivity = async () => {
+      requested();
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+    };
+    const running = runGarminJob(job);
+    await started;
+    await connection()`update host.jobs set lease_owner='worker-new' where id=${job.id}`;
+    release(response('sensitive failed response', 500));
+    await running;
+    expect((await getConfiguration())?.lastError).toBeNull();
+    expect(await connection()`select * from garmin.coverage where status='failed'`).toHaveLength(0);
+    const [saved] = await connection()`select * from host.jobs where id=${job.id}`;
+    expect(saved.lease_owner).toBe('worker-new');
+  });
+  it('keeps old failed coverage discoverable and counts unavailable windows truthfully', async () => {
+    await configure({ key });
+    const sql = connection();
+    await sql`update host.settings set value=value || jsonb_build_object('verifiedGeneration',value->>'generation') where key='garmin'`;
+    await sql`insert into garmin.coverage(stream,start_date,end_date,status) values ('history-health','2001-01-01','2001-01-28','failed'),('sleep','2001-02-01','2001-02-28','unavailable')`;
+    await sql`insert into garmin.coverage(stream,start_date,end_date,status) select 'history-health','2025-01-01'::date+day,'2025-01-01'::date+day,'no-data' from generate_series(0,300) day`;
+    const result = await status();
+    expect(result.coverageSummary).toMatchObject({ windows: 303, failed: 1, unavailable: 1 });
+    expect(result.status).toContain('needs attention');
+    expect(result.coverage.some((row) => row.status === 'failed')).toBe(false);
+    expect(await coveragePage({ filter: 'failed' })).toMatchObject({
+      total: 1,
+      rows: [{ from: '2001-01-01', status: 'failed' }],
+    });
+    expect((await coveragePage({ filter: 'all', offset: 300 })).rows).toHaveLength(3);
+    await expect(coveragePage({ offset: -1 })).rejects.toThrow();
+  });
+
+  it('persists repeated worker failure and clears it only after a successful iteration', async () => {
+    const id = randomUUID();
+    await workerHeartbeat(id);
+    await workerFailure(id);
+    await workerFailure(id);
+    const [failed] = await connection()`select value from host.settings where key='worker'`;
+    expect(failed.value).toMatchObject({ state: 'failed', consecutiveFailures: 2 });
+    expect(failed.value.lastSuccess).toBeTruthy();
+    await workerHeartbeat(id);
+    const [healthy] = await connection()`select value from host.settings where key='worker'`;
+    expect(healthy.value).toMatchObject({ state: 'healthy', consecutiveFailures: 0 });
+    await connection()`delete from host.settings where key='worker'`;
+  });
+  async function plannedRide(manual = false, date = day) {
+    const id = randomUUID();
+    await mutate({
+      idempotencyKey: randomUUID(),
+      commands: [
+        {
+          action: 'workout.create',
+          values: {
+            id,
+            title: 'Matching ride',
+            sport: 'cycling',
+            schedule: { kind: 'independent', date },
+            durationSeconds: 4000,
+          },
+        },
+      ],
+    });
+    if (manual)
+      await mutate({
+        idempotencyKey: randomUUID(),
+        commands: [
+          {
+            action: 'workout.complete',
+            id,
+            expectedRevision: 1,
+            values: {
+              status: 'partial',
+              performedDate: date,
+              durationSeconds: 2400,
+              distanceMeters: 15000,
+              rpe: 6,
+              reason: 'Shortened',
+              notes: 'Keep my notes',
+            },
+          },
+        ],
+      });
+    return id;
+  }
+  async function matchStep() {
+    const job = await claimJob(randomUUID());
+    expect(job?.kind).toBe('garmin-match-activities');
+    await runGarminJob(job!);
+    return job!;
+  }
+  it('matches newly discovered older sessions during initial history, without reenrolling stored rows', async () => {
+    await bootstrap();
+    const date = '2015-04-12'; // Older than both the recent window and the health-history boundary.
+    const id = await plannedRide(false, date);
+    activities = [];
+    await takeStep();
+    for (const _stream of HEALTH_STREAMS) await takeStep();
+    const [history] = await connection()`select payload from host.jobs where kind='garmin-history'`;
+    expect(history.payload.cursor).toMatchObject({ mode: 'initial', phase: 'history-activities' });
+    activities = [
+      activityRow({ startTimeGMT: `${date} 06:00:00`, startTimeLocal: `${date} 08:00:00` }),
+    ];
+    await takeStep();
+    expect(await connection()`select phase,ready from garmin.activity_matches`).toEqual([
+      { phase: 'history-activities', ready: false },
+    ]);
+    expect((await loadWorkspace()).workouts.find((w) => w.id === id)?.completion).toBeNull();
+    await takeStep();
+    await matchStep();
+    expect((await loadWorkspace()).workouts.find((w) => w.id === id)?.completion).toMatchObject({
+      source: 'garmin',
+      linkMethod: 'automatic',
+      performedDate: date,
+    });
+    const [audit] = await connection()`select id from host.changes where actor='system'`;
+    await undoChange({ id: audit.id, idempotencyKey: randomUUID() });
+    activities[0]!.duration = 3700;
+    await scheduleCursor({ mode: 'initial', phase: 'history-activities' });
+    await takeStep();
+    await takeStep();
+    expect(await connection()`select * from garmin.activity_matches`).toHaveLength(0);
+    const state = await loadWorkspace();
+    expect(state.workouts.find((w) => w.id === id)?.completion).toBeNull();
+    expect(state.activities).toHaveLength(1);
+    expect(state.activities[0]?.durationSeconds).toBe(3700);
+    expect(await connection()`select id from host.changes where actor='system'`).toHaveLength(1);
+  });
+  it('links only after pagination closes, audits independently, and restores manual values on undo', async () => {
+    await bootstrap();
+    const id = await plannedRide(true);
+    await takeStep();
+    expect((await loadWorkspace()).workouts.find((w) => w.id === id)?.completion?.source).toBe(
+      'manual',
+    );
+    await takeStep();
+    const job = await matchStep();
+    const state = await loadWorkspace();
+    expect(state.workouts[0]?.completion).toMatchObject({
+      source: 'garmin',
+      linkMethod: 'automatic',
+      status: 'partial',
+      durationSeconds: 3600,
+      distanceMeters: 20000,
+      rpe: 6,
+      reason: 'Shortened',
+      notes: 'Keep my notes',
+    });
+    const [audit] = await connection()`select * from host.changes where actor='system'`;
+    expect(audit.changes).toHaveLength(1);
+    expect(audit.changes[0].entity).toBe('workout');
+    await runGarminJob(job); // stale duplicate claim cannot repeat the mutation
+    expect(await connection()`select id from host.changes where actor='system'`).toHaveLength(1);
+    await undoChange({ id: audit.id, idempotencyKey: randomUUID() });
+    expect((await loadWorkspace()).workouts[0]?.completion).toMatchObject({
+      source: 'manual',
+      durationSeconds: 2400,
+      notes: 'Keep my notes',
+    });
+    expect((await loadWorkspace()).activities).toHaveLength(1);
+    await scheduleCursor({ phase: 'recent-activities' });
+    await takeStep();
+    await takeStep();
+    expect(await connection()`select * from garmin.activity_matches`).toHaveLength(0);
+    expect((await loadWorkspace()).workouts[0]?.completion?.source).toBe('manual');
+  });
+  it('keeps two same-day sessions on separate provider pages ambiguous, across worker restart', async () => {
+    await bootstrap();
+    await plannedRide();
+    let page = 0;
+    blockActivity = async () =>
+      response(page < 2 ? [activityRow({ activityId: String(700 + page++) })] : []);
+    await takeStep();
+    await closeDatabase(); // staging and cursor survive a new connection/worker
+    await takeStep();
+    expect((await loadWorkspace()).workouts[0]?.completion).toBeNull();
+    await takeStep();
+    await matchStep();
+    expect((await loadWorkspace()).workouts[0]?.completion).toBeNull();
+    expect(await connection()`select * from garmin.activity_matches`).toHaveLength(0);
+  });
+  it('discards rejected scans and cancelled imports without speculative links', async () => {
+    await bootstrap();
+    await plannedRide();
+    activities.push(activityRow({ activityId: '901', startTimeGMT: 'invalid' }));
+    await takeStep();
+    await takeStep();
+    expect(await connection()`select * from garmin.activity_matches`).toHaveLength(0);
+    expect((await loadWorkspace()).workouts[0]?.completion).toBeNull();
+    activities = [activityRow({ activityId: '902' })];
+    await scheduleCursor({ phase: 'recent-activities' });
+    await takeStep();
+    expect(await connection()`select * from garmin.activity_matches`).toHaveLength(1);
+    await disconnect();
+    expect(await connection()`select * from garmin.activity_matches`).toHaveLength(0);
+  });
+  it('retains eligibility across an import failure and pause, and never relinks an explicit unlink', async () => {
+    await bootstrap();
+    const id = await plannedRide();
+    await takeStep();
+    nextFailure = { status: 503 };
+    await takeStep();
+    expect(await connection()`select * from garmin.activity_matches`).toHaveLength(1);
+    await pause({ paused: true });
+    await pause({ paused: false });
+    await takeStep();
+    await matchStep();
+    activities = [activityRow({ duration: 3700 })];
+    await scheduleCursor({ phase: 'recent-activities' });
+    await takeStep();
+    await takeStep();
+    const linked = (await loadWorkspace()).workouts.find((w) => w.id === id)!;
+    expect(linked.completion).toMatchObject({ linkMethod: 'automatic', durationSeconds: 3700 });
+    expect(await connection()`select id from host.changes where actor='system'`).toHaveLength(1);
+    await mutate({
+      idempotencyKey: randomUUID(),
+      commands: [{ action: 'workout.unlink', id, expectedRevision: linked.revision }],
+    });
+    activities = [activityRow({ duration: 3900 })];
+    await scheduleCursor({ phase: 'recent-activities' });
+    await takeStep();
+    await takeStep();
+    expect((await loadWorkspace()).workouts[0]?.completion).toBeNull();
+    expect((await loadWorkspace()).activities[0]?.durationSeconds).toBe(3900);
+  });
+  it.each(['unlink', 'undo'] as const)(
+    'honors manual %s across a delayed scan and worker restart',
+    async (action) => {
+      await bootstrap();
+      const id = await plannedRide();
+      await takeStep();
+      const activity = (await loadWorkspace()).activities[0]!;
+      const linked = await mutate({
+        idempotencyKey: randomUUID(),
+        commands: [{ action: 'workout.link', id, expectedRevision: 1, activityId: activity.id }],
+      });
+      if (action === 'undo') await undoChange({ id: linked.id, idempotencyKey: randomUUID() });
+      else
+        await mutate({
+          idempotencyKey: randomUUID(),
+          commands: [{ action: 'workout.unlink', id, expectedRevision: 2 }],
+        });
+      // Simulate a long pause. Matching must retain the importing job's original lower bound,
+      // not its latest update time, matching job creation, or an arbitrary recent-history cutoff.
+      await connection()`update host.jobs set created_at=now()-interval '31 days' where kind='garmin-history'`;
+      await connection()`update host.changes set created_at=now()-interval '30 days'`;
+      await closeDatabase();
+      await takeStep();
+      await matchStep();
+      expect((await loadWorkspace()).workouts[0]?.completion).toBeNull();
+      expect(await connection()`select id from host.changes where actor='system'`).toHaveLength(0);
+    },
+  );
+});
